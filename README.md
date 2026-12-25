@@ -384,7 +384,8 @@ Buzz machine DLLs are 32-bit and cannot be loaded into a 64-bit process. BuzzBri
 - The plugin batches MIDI, tick and render commands on one ordered byte pipe
 - Audio data is transferred via shared memory for minimal latency
 - The bridge host handles the 256-sample chunking required by Buzz machines internally
-- If the bridge process crashes (due to a buggy machine), the DAW process is unaffected
+- If the helper stalls or exits during real-time playback, the plugin limits its wait and returns silence for generators or dry input for effects. A background worker discards late replies or starts a fresh helper. Held notes and internal DSP tails can be lost.
+- If a replacement hangs again within one second of rendered audio, reload the machine manually. See [bridge recovery](docs/performance-audit.md#bridge-recovery) for time limits and offline behavior.
 - Each plugin instance gets its own bridge process and session
 
 The 32-bit plugin variant loads Buzz machines directly in-process without the bridge, which has lower latency but requires a 32-bit DAW.

@@ -187,6 +187,7 @@ if(BUZZVST_64BIT)
 endif()
 set_target_properties(BuzzProcessorTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 add_test(NAME BuzzProcessorTests COMMAND BuzzProcessorTests)
+set_tests_properties(BuzzProcessorTests PROPERTIES TIMEOUT 90)
 
 # Exercise the real machine ABI on Windows without installing a Gear library.
 # The x64 runner can use the same fixture through the matching Win32 host.

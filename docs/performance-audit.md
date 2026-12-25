@@ -2,7 +2,7 @@
 
 Audited on Windows on 2026-12-25 against `dc16910` and the repository's pinned VST3 SDK `3cdf9ca`. The audit covered both processors, the Win32 direct loader, the x64 to Win32 bridge, resampling, automation, MIDI and control operations that can interrupt playback.
 
-**Start with task A.** The largest remaining risk is an unresponsive machine in the bridge. The callback still waits for a pipe response. Batching reduces those waits during normal playback, but a hung child can still stall the audio thread. Tasks B and C can start independently.
+**Follow-up status.** Task A now limits the callback's wait for an unresponsive helper. See [bridge recovery](#bridge-recovery) for the implementation and remaining limitations. The paired results below predate that change. Tasks B and C can start independently.
 
 ## Measurements
 
@@ -54,7 +54,7 @@ Additional changes remove render-path diagnostics and peak scans, reserve common
 ### Compatibility constraints
 
 - Keep the saved-state format, VST IDs, Buzz parameter packing, machine fault guards and oversized work buffers. The bridge command IDs and record sizes are unchanged. The tick sentinel's value carries the scheduled sample count. A zero value retains legacy behavior. Deploy the matching helper to pick up all fixes.
-- Keep MIDI, Tick and Work ordered on one machine thread. The existing command batch fits 64 commands or 4,096 bytes, with synchronous fallback for larger snapshots. Effects still split at 256 frames so a false Work can pass through only its own input.
+- Keep MIDI, Tick and Work ordered on one machine thread. The existing command batch fits 64 commands or 4,096 bytes. Larger snapshots use separate transfers under the same deadline. Effects still split at 256 frames so a false Work can pass through only its own input.
 - Keep the distinction between host frames and 44.1 kHz machine samples. Parameter values are stepped at Buzz ticks. Bypass operates at host offsets. The clock runs relative to activation and uses four ticks per beat. Absolute song alignment remains open in task D.
 - The processor accepts finite host rates from 1,000 to 1,000,000 Hz. Conversion rounds rates to whole microhertz to keep the count predictor and the renderer on the same sample boundaries.
 
@@ -62,7 +62,22 @@ Additional changes remove render-path diagnostics and peak scans, reserve common
 
 Each task below is a separate change with its own evidence and completion checks. Keep the benchmark optional. Use deterministic assertions in CI and report distributions from the same machine for performance decisions.
 
-### A · P0 · Bound bridge stalls and recover failed sessions
+### Bridge recovery
+
+Task A is implemented for the Windows x64 bridge. The direct Win32 plugin runs third-party code in the calling process and has no helper to isolate.
+
+- The callback still waits for current-block audio. The pipe client uses overlapped I/O with one deadline measured from callback entry. The budget is 75% of the buffer duration, clamped to 1–20 ms. The lower limit allows scheduling for very short blocks. It can exceed the duration of those blocks. Timer precision, OS scheduling and other work in the graph can still cause overruns. There is no additional block of plugin latency.
+- All writes, reads, oversized ticks and trailing commands share that budget. A failure hides shared audio immediately. Generators return silence and effects return dry host input for the whole block, including in-place or resampled audio. Callbacks during recovery take the same fallback and skip incoming events and automation. Offline rendering and control operations have a separate 10-second wait per pending I/O.
+- A Windows thread pool worker can spend up to 50 ms draining a known number of late reply bytes and stopping the machine. It never renders the delayed audio. A broken pipe, incomplete write or failed drain forces teardown. Outstanding I/O uses client-owned storage until cancellation completes. The replacement gets a unique pipe and mapping, the selected DLL, tempo, track count and wave files. The first tick resends stateful parameters. Notes, private DSP state and transport phase can be lost.
+- A second forced restart before one second of healthy audio, or unsuccessful restoration, leaves the instance in fallback until reloaded. This prevents repeated launches of a machine that always hangs. Shutdown interrupts control waits and joins the recovery work outside the machine lock.
+
+Run the x64 integration suite with the matching Win32 helper and timing fixture. The tests exercise stalled Work, child exit, dry fallback, late reply isolation, queue capacity, oversized ticks, trailing MIDI, offline processing and shutdown. CTest has a 90-second outer timeout. The optional benchmark reports fallback callbacks separately and measures 4,096 successful calls per case.
+
+In five Windows x64 Release runs with 256 frames at 44.1 kHz, a fixture that slept for 1,500 ms in Work returned control to the host in 4.54–4.81 ms of a 5.80 ms buffer. An abrupt child exit returned control in 1.61–2.33 ms. Each run verified automatic recovery, second-track routing and subsequent playback. The original bridge failed the stall test's 250 ms safety check.
+
+The separate 48 kHz benchmark recorded no fallbacks or full-buffer overruns in 81,920 measured callbacks across the four x64 cases. The median run-level p99 for 64 frames with four MIDI events was 131.0 µs. These five runs are a follow-up smoke test under different system load. They do not establish a speedup over the earlier paired series or guarantee a DAW deadline.
+
+#### Original task A acceptance criteria
 
 **Owner** — Windows IPC. Start in `src/bridge/BridgeClient.{h,cpp}`, `BridgeIPC.h`, `BuzzBridgeHost32.cpp` and `tests/test_MachineTiming.cpp`. Coordinate the processor fallback with B.
 

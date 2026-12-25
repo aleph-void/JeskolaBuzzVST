@@ -17,6 +17,7 @@
 #include <string>
 #include <bitset>
 #include <mutex>
+#include <atomic>
 
 namespace BuzzVst {
 
@@ -108,6 +109,13 @@ protected:
 
 #ifdef BUZZVST_64BIT
 	BridgeClient bridge;
+	PTP_WORK recoveryWork = nullptr;
+	std::atomic<bool> recovering{false};
+	std::string activeBridgeDll;
+	int healthyFramesNeeded = 0;
+	void recoverBridge();
+	bool restoreBridge();
+	void stopRecovery();
 	std::vector<BridgeTickParam> tickParams;
 	std::string bridgeHostPath;
 	std::vector<BridgeParamInfo> bridgeParamInfos; // cached for sending to controller

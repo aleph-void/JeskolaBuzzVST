@@ -2,21 +2,31 @@
 #include "BridgeClient.h"
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
 
 namespace BuzzVst {
 
 BridgeClient::BridgeClient()
 {
+	io.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	interrupt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+	if (!timer) timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
 }
 
 BridgeClient::~BridgeClient()
 {
 	Stop();
+	if (interrupt) CloseHandle(interrupt);
+	if (timer) CloseHandle(timer);
+	if (io.hEvent) CloseHandle(io.hEvent);
 }
 
 bool BridgeClient::Start(const std::string& hostExePath)
 {
 	Stop();
+	if (!io.hEvent || !timer || !interrupt || WaitForSingleObject(interrupt, 0) != WAIT_TIMEOUT)
+		return false;
 
 	// Generate a unique session ID from current time + process ID
 	LARGE_INTEGER counter;
@@ -58,7 +68,6 @@ bool BridgeClient::Start(const std::string& hostExePath)
 
 	hProcess = pi.hProcess;
 	CloseHandle(pi.hThread);
-	processRunning = true;
 
 	// Wait for the pipe to become available.
 	// The host process needs time to start up and create the pipe.
@@ -77,7 +86,7 @@ bool BridgeClient::Start(const std::string& hostExePath)
 			GENERIC_READ | GENERIC_WRITE,
 			0, nullptr,
 			OPEN_EXISTING,
-			0, nullptr
+			FILE_FLAG_OVERLAPPED, nullptr
 		);
 
 		if (hPipe != INVALID_HANDLE_VALUE) {
@@ -95,7 +104,8 @@ bool BridgeClient::Start(const std::string& hostExePath)
 
 		// A fixed 100 ms sleep kept a ready machine muted during startup.
 		// Back off for slow loaders and wake immediately if the child exits.
-		if (WaitForSingleObject(hProcess, delayMs) != WAIT_TIMEOUT) break;
+		HANDLE events[] = {hProcess, interrupt};
+		if (WaitForMultipleObjects(2, events, FALSE, delayMs) != WAIT_TIMEOUT) break;
 		if (delayMs < 64) delayMs *= 2;
 	}
 
@@ -107,7 +117,7 @@ bool BridgeClient::Start(const std::string& hostExePath)
 
 	DWORD mode = PIPE_READMODE_BYTE;
 	SetNamedPipeHandleState(hPipe, &mode, nullptr, nullptr);
-	pipe.SetHandle(hPipe);
+	pipe = hPipe;
 
 	// The host creates the pipe before the audio mapping. A ping confirms
 	// that it has finished initialization, even when we connected immediately.
@@ -122,26 +132,124 @@ bool BridgeClient::Start(const std::string& hostExePath)
 
 void BridgeClient::Stop()
 {
-	if (pipe.IsValid()) {
-		// Do not wait on a synchronous pipe read before the timed process wait.
-		pipe.SendCommand(kCmdShutdown);
+	// Only the control or recovery thread tears down the session. Closing
+	// the client end makes a healthy helper leave its command loop.
+	if (pipe != INVALID_HANDLE_VALUE) {
+		if (pending) CancelIoEx(pipe, &io);
+		if (failed && hProcess) TerminateProcess(hProcess, 1);
+		if (pending) {
+			DWORD bytes;
+			GetOverlappedResult(pipe, &io, &bytes, TRUE);
+			pending = false;
+		}
+		CloseHandle(pipe);
+		pipe = INVALID_HANDLE_VALUE;
 	}
 
-	pipe.Close();
 	sharedMem.Close();
 	batching = false;
+	failed = false;
+	unreadReplies = -1;
+	deadline = Clock::time_point::max();
 	queuedBytes = queuedCommands = 0;
 
 	if (hProcess) {
 		// Wait briefly for graceful exit
-		if (WaitForSingleObject(hProcess, 2000) == WAIT_TIMEOUT) {
+		if (WaitForSingleObject(hProcess, 500) == WAIT_TIMEOUT) {
 			TerminateProcess(hProcess, 1);
 		}
 		CloseHandle(hProcess);
 		hProcess = nullptr;
 	}
+}
 
-	processRunning = false;
+void BridgeClient::BeginAudioBlock(Clock::time_point end)
+{
+	batching = true;
+	deadline = end;
+	timerArmed = false;
+}
+
+bool BridgeClient::Transfer(bool write, void* data, uint32_t size)
+{
+	if (!IsRunning()) return false;
+	auto* cursor = static_cast<char*>(data);
+	while (size) {
+		const bool realtime = deadline != Clock::time_point::max();
+		if (realtime && Clock::now() >= deadline) break;
+		const DWORD count = std::min<DWORD>(size, sizeof(ioBuffer));
+		if (write) memcpy(ioBuffer, cursor, count);
+		DWORD bytes = 0;
+		BOOL done = write ? WriteFile(pipe, ioBuffer, count, &bytes, &io)
+		                  : ReadFile(pipe, ioBuffer, count, &bytes, &io);
+		if (!done) {
+			if (GetLastError() != ERROR_IO_PENDING) break;
+			pending = true;
+			if (realtime) {
+				// Arm once, lazily. Partial reads, batch flushes and oversized
+				// ticks all share the time left in this callback.
+				if (!timerArmed) {
+					LARGE_INTEGER due;
+					due.QuadPart = -std::chrono::duration_cast<std::chrono::nanoseconds>(
+						deadline - Clock::now()).count() / 100;
+					if (due.QuadPart >= 0 || !SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) break;
+					timerArmed = true;
+				}
+				HANDLE events[] = {io.hEvent, timer};
+				if (WaitForMultipleObjects(2, events, FALSE, 50) != WAIT_OBJECT_0) break;
+			} else {
+				HANDLE events[] = {interrupt, io.hEvent};
+				if (WaitForMultipleObjects(2, events, FALSE, 10000) != WAIT_OBJECT_0 + 1) break;
+			}
+			if (!GetOverlappedResult(pipe, &io, &bytes, FALSE)) break;
+			pending = false;
+		}
+		if (!bytes) break;
+		if (!write) memcpy(cursor, ioBuffer, bytes);
+		cursor += bytes;
+		size -= bytes;
+	}
+	// Do not cancel, close, reuse ioBuffer or wait for the process here.
+	if (size) {
+		failed = true;
+		// Audio requests only return fixed-size acknowledgements. Never
+		// attempt to resume a partial write or a variable-length response.
+		if (batching && !write && size <= kMaxQueuedCommands * sizeof(BridgeRespHeader))
+			unreadReplies = (int)size;
+	}
+	return !failed;
+}
+
+bool BridgeClient::DrainLateBlock()
+{
+	if (!failed || unreadReplies < 0) return false;
+	const auto end = Clock::now() + std::chrono::milliseconds(50);
+	if (pending) {
+		DWORD bytes = 0;
+		if (WaitForSingleObject(io.hEvent, 50) != WAIT_OBJECT_0 ||
+		    !GetOverlappedResult(pipe, &io, &bytes, FALSE) || !bytes ||
+		    bytes > (DWORD)unreadReplies) return false;
+		pending = false;
+		unreadReplies -= (int)bytes;
+	}
+	// No new Work can run until all late bytes have been discarded and
+	// Stop has silenced any notes whose releases fell in the lost block.
+	char discard[kMaxQueuedCommands * sizeof(BridgeRespHeader)];
+	deadline = end;
+	timerArmed = false;
+	failed = false;
+	const bool ok = Read(discard, unreadReplies) && StopMachine();
+	deadline = Clock::time_point::max();
+	unreadReplies = -1;
+	failed = !ok;
+	if (ok) sharedMem.GetAudio()->hasOutput = 0;
+	return ok;
+}
+
+bool BridgeClient::Request(BridgeCommand cmd, const void* payload, uint32_t size, BridgeRespHeader& reply)
+{
+	const BridgeCmdHeader header{cmd, size};
+	return Write(&header, sizeof(header)) && (!size || Write(payload, size)) && Read(&reply, sizeof(reply));
 }
 
 bool BridgeClient::FlushAudioCommands()
@@ -150,11 +258,15 @@ bool BridgeClient::FlushAudioCommands()
 	const int count = queuedCommands;
 	const uint32_t bytes = queuedBytes;
 	queuedCommands = queuedBytes = 0;
+	if (failed) return false;
+	if (Clock::now() >= deadline) {
+		// Still at a command boundary. No part of this batch was sent.
+		unreadReplies = 0;
+		failed = true;
+		return false;
+	}
 	BridgeRespHeader replies[kMaxQueuedCommands];
-	if (!pipe.WriteAll(commands, bytes) || !pipe.ReadAll(replies, count * sizeof(BridgeRespHeader))) {
-		// A partial batch cannot be retried on the same byte stream.
-		pipe.Close();
-		processRunning = false;
+	if (!Write(commands, bytes) || !Read(replies, count * sizeof(BridgeRespHeader))) {
 		return false;
 	}
 	for (int i = 0; i < count; ++i) {
@@ -165,13 +277,16 @@ bool BridgeClient::FlushAudioCommands()
 
 bool BridgeClient::EndAudioBlock()
 {
+	const bool ok = FlushAudioCommands();
 	batching = false;
-	return FlushAudioCommands();
+	if (timerArmed) CancelWaitableTimer(timer);
+	deadline = Clock::time_point::max();
+	return ok && !failed;
 }
 
 bool BridgeClient::SendAndWaitOk(BridgeCommand cmd, const void* payload, uint32_t payloadSize)
 {
-	if (!pipe.IsValid()) return false;
+	if (!IsRunning()) return false;
 	if (batching) {
 		// The pipe is a byte stream. Keep the existing command framing and
 		// response order, but avoid a round trip for every note and tick.
@@ -188,13 +303,10 @@ bool BridgeClient::SendAndWaitOk(BridgeCommand cmd, const void* payload, uint32_
 			++queuedCommands;
 			return cmd != kCmdWork || FlushAudioCommands();
 		}
-		// Large initial parameter snapshots use the original synchronous path.
+		// Large snapshots use the same deadline as the preceding flush.
 	}
-	if (!pipe.SendCommand(cmd, payload, payloadSize)) return false;
-
 	BridgeRespHeader resp;
-	if (!pipe.ReadResponse(resp)) return false;
-	return resp.resp == kRespOk;
+	return Request(cmd, payload, payloadSize, resp) && resp.resp == kRespOk;
 }
 
 bool BridgeClient::Ping()
@@ -294,19 +406,16 @@ bool BridgeClient::ClearWaves()
 
 bool BridgeClient::GetMachineInfo(BridgeMachineInfo& info, std::vector<BridgeParamInfo>& params)
 {
-	if (!pipe.IsValid()) return false;
-	if (!pipe.SendCommand(kCmdGetInfo)) return false;
-
 	BridgeRespHeader resp;
-	if (!pipe.ReadResponse(resp)) return false;
+	if (!Request(kCmdGetInfo, nullptr, 0, resp)) return false;
 	if (resp.resp != kRespMachineInfo) return false;
 
-	if (!pipe.ReadAll(&info, sizeof(info))) return false;
+	if (!Read(&info, sizeof(info))) return false;
 
 	int totalParams = info.numGlobalParams + info.numTrackParams;
 	params.resize(totalParams);
 	if (totalParams > 0) {
-		if (!pipe.ReadAll(params.data(), totalParams * sizeof(BridgeParamInfo))) return false;
+		if (!Read(params.data(), totalParams * sizeof(BridgeParamInfo))) return false;
 	}
 
 	return true;
@@ -314,19 +423,15 @@ bool BridgeClient::GetMachineInfo(BridgeMachineInfo& info, std::vector<BridgePar
 
 std::string BridgeClient::DescribeValue(int param, int value)
 {
-	if (!pipe.IsValid()) return "";
-
 	BridgeDescribeValue dv = {};
 	dv.param = param;
 	dv.value = value;
-	if (!pipe.SendCommand(kCmdDescribeValue, &dv, sizeof(dv))) return "";
-
 	BridgeRespHeader resp;
-	if (!pipe.ReadResponse(resp)) return "";
+	if (!Request(kCmdDescribeValue, &dv, sizeof(dv), resp)) return "";
 	if (resp.resp != kRespDescribeValue || resp.payloadSize == 0) return "";
 
 	std::string result(resp.payloadSize, '\0');
-	if (!pipe.ReadAll(&result[0], resp.payloadSize)) return "";
+	if (!Read(&result[0], resp.payloadSize)) return "";
 	// Remove trailing null if present
 	while (!result.empty() && result.back() == '\0') result.pop_back();
 	return result;
@@ -334,7 +439,7 @@ std::string BridgeClient::DescribeValue(int param, int value)
 
 BridgeSharedAudio* BridgeClient::GetAudio()
 {
-	return sharedMem.GetAudio();
+	return IsRunning() ? sharedMem.GetAudio() : nullptr;
 }
 
 } // namespace BuzzVst
