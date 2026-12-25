@@ -1,5 +1,6 @@
 #include "TestFramework.h"
 #include "vst3/GeneratorProcessor.h"
+#include "vst3/EffectProcessor.h"
 #include "public.sdk/source/common/memorystream.h"
 #include "public.sdk/source/vst/hosting/eventlist.h"
 #include "public.sdk/source/vst/hosting/parameterchanges.h"
@@ -40,6 +41,9 @@ struct Block {
 
 	Block(int count, double tempo) : left(count), right(count), channels{left.data(), right.data()} {
 		output.numChannels = 2;
+		// Deterministic timing tests can render one frame per callback on
+		// heavily loaded CI runners. Fault tests and benchmarks opt into realtime.
+		data.processMode = kOffline;
 		output.channelBuffers32 = channels;
 		context.state = ProcessContext::kTempoValid;
 		context.tempo = tempo;
@@ -49,12 +53,13 @@ struct Block {
 		data.outputs = &output;
 		data.inputEvents = &events;
 	}
-	void note(int offset, bool on) {
+	void note(int offset, bool on, int pitch = 60, int channel = 0) {
 		Event event{};
 		event.sampleOffset = offset;
 		event.type = on ? Event::kNoteOnEvent : Event::kNoteOffEvent;
 		if (on) {
-			event.noteOn.pitch = 60;
+			event.noteOn.pitch = pitch;
+			event.noteOn.channel = channel;
 			event.noteOn.velocity = 1.f;
 		} else {
 			event.noteOff.pitch = 60;
@@ -295,6 +300,153 @@ TEST(MachineTiming, ResampledNotesIndependentOfBlockSize) {
 }
 
 #ifdef BUZZVST_64BIT
+TEST(MachineTiming, HungWorkOrDeadChildReturnsSilenceAndRecovers) {
+	using Clock = std::chrono::steady_clock;
+	for (int pitch : {125, 124}) {
+		TimingProcessor processor;
+		ASSERT_TRUE(processor.prepare(44100, 256));
+		processor.setTrackCount(2);
+		Block block(256, 120);
+		block.data.processMode = kRealtime;
+		block.note(0, true, pitch, 15);
+		auto start = Clock::now();
+		processor.process(block.data);
+		std::printf(" pitch %d returned in %.2f ms ", pitch,
+			std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+		ASSERT_TRUE(Clock::now() - start < std::chrono::milliseconds(250));
+		for (float sample : block.left) ASSERT_EQ(sample, 0.f);
+		block.events.clear();
+		// Keep rendering while the helper restarts. Its old gate must stay off.
+		bool recovered = false;
+		while (Clock::now() - start < std::chrono::seconds(5)) {
+			auto before = Clock::now();
+			processor.process(block.data);
+			ASSERT_TRUE(Clock::now() - before < std::chrono::milliseconds(250));
+			ASSERT_EQ(block.left[1], 0.f);
+			if (block.left[0] > 0.f) { recovered = true; break; }
+			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		}
+		ASSERT_TRUE(recovered);
+		// The replacement must also have the second track allocated.
+		ParameterChanges changes;
+		int32 index = 0;
+		auto* q = changes.addParameterData(kBuzzTrackParamBase + kTrackParamStride, index);
+		q->addPoint(0, 1., index);
+		block.data.inputParameterChanges = &changes;
+		block.note(0, false);
+		processor.process(block.data);
+		ASSERT_EQ(block.left[1], -0.125f);
+		block.data.inputParameterChanges = nullptr;
+		block.events.clear();
+		block.note(0, true);
+		processor.process(block.data);
+		ASSERT_EQ(block.left[1], -0.375f);
+	}
+}
+
+TEST(MachineTiming, TimedOutEffectKeepsInPlaceDryInput) {
+	// Use the generator fixture as a deliberately destructive effect.
+	class Effect : public EffectProcessor {
+	public:
+		bool acceptsMachineType(int) const override { return true; }
+		bool prepare(double rate) {
+			ProcessSetup setup{};
+			setup.sampleRate = rate;
+			setup.maxSamplesPerBlock = 512;
+			if (setupProcessing(setup) != kResultOk) return false;
+			bridgeHostPath = BUZZ_TEST_BRIDGE_DIR "/BuzzBridgeHost32.exe";
+			if (!loadBuzzMachine(BUZZ_TEST_BRIDGE_DIR "/BuzzTimingMachine.dll")) return false;
+			machineType = MT_EFFECT;
+			return true;
+		}
+	};
+	for (double rate : {44100., 48000.}) {
+		Effect effect;
+		ASSERT_TRUE(effect.prepare(rate));
+		Block block(512, 120);
+		block.data.processMode = kRealtime;
+		block.data.inputs = &block.output;
+		block.data.numInputs = 1;
+		block.note(300, true, 125, 15);
+		for (int i = 0; i < 512; ++i) {
+			block.left[i] = i / 512.f;
+			block.right[i] = -block.left[i];
+		}
+		effect.process(block.data);
+		for (int i = 0; i < 512; ++i) {
+			ASSERT_EQ(block.left[i], i / 512.f);
+			ASSERT_EQ(block.right[i], -i / 512.f);
+		}
+	}
+}
+
+TEST(MachineTiming, LateReplyIsDrainedBeforeNextWork) {
+	BridgeClient bridge;
+	ASSERT_TRUE(bridge.Start(BUZZ_TEST_BRIDGE_DIR "/BuzzBridgeHost32.exe"));
+	ASSERT_TRUE(bridge.LoadDll(BUZZ_TEST_BRIDGE_DIR "/BuzzTimingMachine.dll"));
+	ASSERT_TRUE(bridge.InitMachine());
+	bridge.BeginAudioBlock(BridgeClient::Clock::now() + std::chrono::milliseconds(10));
+	ASSERT_TRUE(bridge.SendMidiNote(15, 126, 127));
+	ASSERT_FALSE(bridge.Work(64, WM_WRITE));
+	ASSERT_FALSE(bridge.EndAudioBlock());
+	ASSERT_FALSE(bridge.IsRunning());
+	ASSERT_FALSE(bridge.GetAudio());
+	ASSERT_FALSE(bridge.Ping());
+	std::this_thread::sleep_for(std::chrono::milliseconds(120));
+	ASSERT_TRUE(bridge.DrainLateBlock());
+	ASSERT_TRUE(bridge.Ping());
+	ASSERT_TRUE(bridge.Work(64, WM_WRITE));
+	ASSERT_EQ(bridge.GetAudio()->outputLeft[1], 0.f);
+}
+
+TEST(MachineTiming, TrailingMidiAndOversizedTickRespectDeadline) {
+	for (int mode : {0, 1, 2}) {
+		BridgeClient bridge;
+		ASSERT_TRUE(bridge.Start(BUZZ_TEST_BRIDGE_DIR "/BuzzBridgeHost32.exe"));
+		ASSERT_TRUE(bridge.LoadDll(BUZZ_TEST_BRIDGE_DIR "/BuzzTimingMachine.dll"));
+		ASSERT_TRUE(bridge.InitMachine());
+		std::vector<BridgeTickParam> large(600, {1000, NOTE_OFF});
+		auto start = BridgeClient::Clock::now();
+		bridge.BeginAudioBlock(start + std::chrono::milliseconds(10));
+		ASSERT_TRUE(bridge.SendMidiNote(15, mode == 1 ? 122 : 123, 127));
+		if (mode == 1) ASSERT_FALSE(bridge.Tick(large));
+		if (mode == 2) {
+			for (int i = 0; i < 100 && bridge.IsRunning(); ++i)
+				bridge.SendMidiNote(0, 60, 0);
+		}
+		ASSERT_FALSE(bridge.EndAudioBlock());
+		ASSERT_TRUE(BridgeClient::Clock::now() - start < std::chrono::milliseconds(250));
+		bridge.Stop();
+		ASSERT_TRUE(BridgeClient::Clock::now() - start < std::chrono::milliseconds(950));
+	}
+}
+
+TEST(MachineTiming, OfflineRenderWaitsForSlowWork) {
+	TimingProcessor processor;
+	ASSERT_TRUE(processor.prepare(44100, 128));
+	Block block(128, 120);
+	block.data.processMode = kOffline;
+	block.note(0, true, 126, 15);
+	processor.process(block.data);
+	ASSERT_EQ(block.left[1], -0.375f);
+}
+
+TEST(MachineTiming, ShutdownInterruptsBlockedControlRead) {
+	BridgeClient bridge;
+	ASSERT_TRUE(bridge.Start(BUZZ_TEST_BRIDGE_DIR "/BuzzBridgeHost32.exe"));
+	ASSERT_TRUE(bridge.LoadDll(BUZZ_TEST_BRIDGE_DIR "/BuzzTimingMachine.dll"));
+	ASSERT_TRUE(bridge.InitMachine());
+	const auto start = BridgeClient::Clock::now();
+	bool delivered = false;
+	std::thread control([&] { delivered = bridge.SendMidiNote(15, 123, 127); });
+	std::this_thread::sleep_for(std::chrono::milliseconds(30));
+	bridge.InterruptControlWaits();
+	control.join();
+	bridge.Stop();
+	ASSERT_FALSE(delivered);
+	ASSERT_TRUE(BridgeClient::Clock::now() - start < std::chrono::milliseconds(950));
+}
+
 TEST(MachineTiming, FailedWorkCannotReplayPreviousAudio) {
 	BridgeClient bridge;
 	ASSERT_TRUE(bridge.Start(BUZZ_TEST_BRIDGE_DIR "/BuzzBridgeHost32.exe"));
@@ -340,21 +492,30 @@ TEST(MachineTiming, CallbackBenchmark) {
 	for (int size : {64, 512}) {
 		for (int notes : {0, 4}) {
 			Block block(size, 120.75);
+			block.data.processMode = kRealtime;
 			for (int i = 0; i < notes; ++i)
 				block.note((2 * i + 1) * size / (2 * notes), i % 2 == 0);
 			for (int i = 0; i < 256; ++i) processor.process(block.data);
 			using Clock = std::chrono::steady_clock;
 			std::vector<double> us(4096);
-			int late = 0;
-			for (auto& time : us) {
+			int late = 0, fallback = 0;
+			for (size_t i = 0; i < us.size();) {
 				auto start = Clock::now();
 				processor.process(block.data);
-				time = std::chrono::duration<double, std::micro>(Clock::now() - start).count();
+				double time = std::chrono::duration<double, std::micro>(Clock::now() - start).count();
+				if (block.output.silenceFlags) {
+					// Do not report fallback silence as a fast successful render.
+					ASSERT_TRUE(++fallback < 1000);
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+					continue;
+				}
+				us[i++] = time;
 				if (time > size * 1.e6 / 48000) ++late;
 			}
 			std::sort(us.begin(), us.end());
 			std::printf("\n%d frames, %d events, us p50 %.2f p99 %.2f max %.2f late %d/%zu",
 				size, notes, us[us.size()/2], us[us.size()*99/100], us.back(), late, us.size());
+			std::printf(" fallback %d", fallback);
 		}
 	}
 	std::printf("\n");

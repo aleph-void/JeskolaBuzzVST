@@ -23,6 +23,9 @@ BuzzProcessor::BuzzProcessor()
 
 BuzzProcessor::~BuzzProcessor()
 {
+#ifdef BUZZVST_64BIT
+	stopRecovery();
+#endif
 	loader.Unload();
 }
 
@@ -43,6 +46,9 @@ tresult PLUGIN_API BuzzProcessor::initialize(FUnknown* context)
 
 tresult PLUGIN_API BuzzProcessor::terminate()
 {
+#ifdef BUZZVST_64BIT
+	stopRecovery();
+#endif
 	std::lock_guard<std::recursive_mutex> lock(machineMutex);
 #ifdef BUZZVST_64BIT
 	bridge.Stop();
@@ -110,6 +116,13 @@ void BuzzProcessor::updateResamplers()
 {
 	needsResampling = (std::abs(processSetup.sampleRate - kBuzzMachineRate) > 1.0);
 
+#ifdef BUZZVST_64BIT
+	if (!needsResampling) {
+		const int frames = std::clamp<int>(processSetup.maxSamplesPerBlock, 1, 65536);
+		resampleBufOutL.resize(frames);
+		resampleBufOutR.resize(frames);
+	}
+#endif
 	if (needsResampling) {
 		// Output: upsample machine rate (44100) -> host rate
 		resamplerOutL.init(kBuzzMachineRate, processSetup.sampleRate);
@@ -150,6 +163,9 @@ tresult PLUGIN_API BuzzProcessor::canProcessSampleSize(int32 symbolicSampleSize)
 tresult PLUGIN_API BuzzProcessor::process(ProcessData& data)
 {
 	if (data.numSamples < 0 || data.numSamples > 65536) return kResultOk;
+#ifdef BUZZVST_64BIT
+	const auto started = BridgeClient::Clock::now();
+#endif
 	auto silence = [&] {
 		if (data.numSamples == 0 || data.numOutputs <= 0 || !data.outputs) return;
 		auto& bus = data.outputs[0];
@@ -159,6 +175,30 @@ tresult PLUGIN_API BuzzProcessor::process(ProcessData& data)
 		}
 		bus.silenceFlags = (1ULL << bus.numChannels) - 1;
 	};
+#ifdef BUZZVST_64BIT
+	auto fallback = [&] {
+		if (!acceptsMachineType(MT_EFFECT) || !data.inputs || data.numInputs < 1 ||
+		    data.inputs[0].numChannels < 1 || !data.inputs[0].channelBuffers32) {
+			silence();
+			return;
+		}
+		if (!data.outputs || data.numOutputs < 1 || !data.outputs[0].channelBuffers32) return;
+		auto& in = data.inputs[0];
+		auto& out = data.outputs[0];
+		for (int ch = 0; ch < out.numChannels; ++ch) {
+			auto* dst = out.channelBuffers32[ch];
+			auto* src = in.channelBuffers32[std::min<int>(ch, in.numChannels - 1)];
+			if (!dst || dst == src) continue;
+			if (src) std::copy_n(src, data.numSamples, dst);
+			else std::fill_n(dst, data.numSamples, 0.f);
+		}
+		out.silenceFlags = 0;
+	};
+	if (recovering.load()) {
+		fallback();
+		return kResultOk;
+	}
+#endif
 	std::unique_lock<std::recursive_mutex> lock(machineMutex, std::try_to_lock);
 	if (!lock.owns_lock()) {
 		rememberReleases(data.inputEvents);
@@ -168,6 +208,13 @@ tresult PLUGIN_API BuzzProcessor::process(ProcessData& data)
 
 	const bool startBypass = bBypass;
 	const auto bypassStart = processParameterChanges(data.inputParameterChanges);
+#ifdef BUZZVST_64BIT
+	if (!machineReady && !activeBridgeDll.empty()) {
+		applyParameterChanges(INT32_MAX);
+		fallback();
+		return kResultOk;
+	}
+#endif
 	if (data.numSamples == 0 || data.numOutputs == 0 || !data.outputs ||
 	    !machineReady || loader.IsFaulted() || data.outputs[0].numChannels < 1 ||
 	    !data.outputs[0].channelBuffers32 || !data.outputs[0].channelBuffers32[0]) {
@@ -233,6 +280,20 @@ tresult PLUGIN_API BuzzProcessor::process(ProcessData& data)
 		outputs = resOutPtrs;
 		processSamples = machineSamples;
 	}
+#ifdef BUZZVST_64BIT
+	// Preserve dry in-place input even if a later Work in the block stalls.
+	if (!shouldResample() && machineType == MT_EFFECT && hostInputs && numInputChannels > 0 &&
+	    (hostOutputs[0] == hostInputs[0] || (numOutputChannels > 1 && numInputChannels > 1 &&
+	                                        hostOutputs[1] == hostInputs[1]))) {
+		if ((int)resampleBufOutL.size() < processSamples) {
+			resampleBufOutL.resize(processSamples);
+			resampleBufOutR.resize(processSamples);
+		}
+		resOutPtrs[0] = resampleBufOutL.data();
+		resOutPtrs[1] = resampleBufOutR.data();
+		outputs = resOutPtrs;
+	}
+#endif
 
 	// Process in chunks, handling tick boundaries and Buzz's 256-sample limit
 	int32 samplesRemaining = processSamples;
@@ -245,7 +306,12 @@ tresult PLUGIN_API BuzzProcessor::process(ProcessData& data)
 	// The host subdivides generator requests into 256-sample machine calls.
 	// Keep effects at 256 so each false Work result can pass its own input through.
 	if (machineType == MT_GENERATOR) maxChunk = kBridgeMaxSamples;
-	bridge.BeginAudioBlock();
+	// Reserve a quarter block for fallback and scheduling. Tiny callbacks need a
+	// scheduling floor. Offline renders use the longer control I/O timeout.
+	const auto budget = std::chrono::microseconds(std::clamp<int>(
+		(int)(data.numSamples * 750000. / processSetup.sampleRate), 1000, 20000));
+	bridge.BeginAudioBlock(data.processMode == kOffline ? BridgeClient::Clock::time_point::max()
+	                                                  : started + budget);
 #endif
 	updateMasterInfo(data.processContext);
 	replayReleases();
@@ -297,6 +363,9 @@ tresult PLUGIN_API BuzzProcessor::process(ProcessData& data)
 		// Let subclass handle the actual audio processing
 		processAudioBlock(chunkInputs, chunkOutputs,
 		                  numInputChannels, numOutputChannels, blockSize);
+#ifdef BUZZVST_64BIT
+		if (bridge.Failed()) break;
+#endif
 
 		offset += blockSize;
 		samplesRemaining -= blockSize;
@@ -309,10 +378,23 @@ tresult PLUGIN_API BuzzProcessor::process(ProcessData& data)
 	// At high host rates some blocks consume no machine samples. Keep
 	// pending note ticks until the first sample of the next nonempty block.
 	applyParameterChanges(INT32_MAX);
+#ifdef BUZZVST_64BIT
+	if (bridge.Failed()) nextEventIdx = blockEvents.size();
+#endif
 	while (nextEventIdx < blockEvents.size())
 		eventTick |= applyMidiEvent(blockEvents[nextEventIdx++].event);
 #ifdef BUZZVST_64BIT
 	bridge.EndAudioBlock();
+	if (bridge.Failed()) {
+		if (recoveryWork && !recovering.exchange(true)) SubmitThreadpoolWork(recoveryWork);
+		fallback();
+		return kResultOk;
+	}
+	if (healthyFramesNeeded > 0) healthyFramesNeeded -= data.numSamples;
+	if (!shouldResample() && outputs != hostOutputs) {
+		for (int ch = 0; ch < numOutputChannels; ++ch)
+			std::copy_n(outputs[ch], data.numSamples, hostOutputs[ch]);
+	}
 #endif
 
 	// --- Resampling postamble: upsample machine-rate output to host rate ---
@@ -947,6 +1029,62 @@ void BuzzProcessor::updateMasterInfo(ProcessContext* ctx)
 
 #ifdef BUZZVST_64BIT
 
+void BuzzProcessor::stopRecovery()
+{
+	if (!recoveryWork) return;
+	bridge.InterruptControlWaits();
+	{
+		std::lock_guard<std::recursive_mutex> lock(machineMutex);
+		machineReady = false;
+	}
+	// Never wait for the worker while holding machineMutex.
+	WaitForThreadpoolWorkCallbacks(recoveryWork, TRUE);
+	CloseThreadpoolWork(recoveryWork);
+	bridge.ResumeControlWaits();
+	recoveryWork = nullptr;
+	recovering = false;
+}
+
+void BuzzProcessor::recoverBridge()
+{
+	std::lock_guard<std::recursive_mutex> lock(machineMutex);
+	// A control-side reload may have replaced the failed session already.
+	if (bridge.Failed() && machineReady) {
+		machineReady = restoreBridge();
+		if (!machineReady) bridge.Stop();
+	}
+	recovering = false;
+}
+
+bool BuzzProcessor::restoreBridge()
+{
+	const int bpm = tempo > 0 ? (int)tempo : 125;
+	if (bridge.DrainLateBlock()) {
+		// The master update might have been in an unsent batch.
+		if (!bridge.SetMasterInfo(bpm, (int)kBuzzMachineRate, 4)) return false;
+	} else {
+		// A machine that hangs immediately on every load must not create
+		// an unbounded process restart loop. A manual load always rearms it.
+		if (healthyFramesNeeded > 0 || !bridge.Start(bridgeHostPath) ||
+		    !bridge.LoadDll(activeBridgeDll) ||
+		    !bridge.SetMasterInfo(bpm, (int)kBuzzMachineRate, 4) ||
+		    !bridge.InitMachine() || !bridge.SetNumTracks(numTracks)) return false;
+		for (const auto& wave : loadedWavePaths)
+			if (!bridge.LoadWave(wave.slotIndex, wave.filePath)) return false;
+		healthyFramesNeeded = (int)processSetup.sampleRate;
+	}
+
+	// The first tick sends the cached MPF_STATE values. Never replay
+	// transient triggers, active notes or converter tails from the old DLL.
+	std::fill(globalParamChanged.begin(), globalParamChanged.end(), false);
+	for (auto& row : trackParamChanged) std::fill(row.begin(), row.end(), false);
+	const double savedTempo = tempo;
+	resetTiming();
+	tempo = savedTempo;
+	updateResamplers();
+	return true;
+}
+
 bool BuzzProcessor::ensureBridgeRunning()
 {
 	if (bridge.IsRunning()) return true;
@@ -991,7 +1129,14 @@ bool BuzzProcessor::ensureBridgeRunning()
 bool BuzzProcessor::loadBuzzMachine(const std::string& path, std::string* error)
 {
 	machineReady = false;
+	activeBridgeDll.clear();
 	if (path.empty()) return false;
+	if (!recoveryWork) {
+		recoveryWork = CreateThreadpoolWork([](PTP_CALLBACK_INSTANCE, void* context, PTP_WORK) {
+			static_cast<BuzzProcessor*>(context)->recoverBridge();
+		}, this, nullptr);
+		if (!recoveryWork) return false;
+	}
 
 	if (!ensureBridgeRunning()) {
 		OutputDebugStringA("[BuzzBridge] loadBuzzMachine: ensureBridgeRunning failed\n");
@@ -1173,6 +1318,9 @@ bool BuzzProcessor::loadBuzzMachine(const std::string& path, std::string* error)
 	}
 
 	tickParams.reserve(numGlobal + std::max(numTracks, (int)kMaxTracks) * numTrackParams + 1);
+	if (!bridge.IsRunning()) return false;
+	activeBridgeDll = path;
+	healthyFramesNeeded = 0;
 	resetTiming();
 	machineReady = true;
 	return true;
