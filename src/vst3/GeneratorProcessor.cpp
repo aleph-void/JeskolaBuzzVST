@@ -38,8 +38,6 @@ void GeneratorProcessor::processAudioBlock(float** inputs, float** outputs,
 	// 64-bit: send audio through bridge
 	auto* audio = bridge.GetAudio();
 	if (!audio) {
-		static int noAudioLog = 0;
-		if (noAudioLog++ < 3) OutputDebugStringA("[BuzzBridge] processAudio: GetAudio() returned null\n");
 		for (int32 ch = 0; ch < numOutputChannels; ch++)
 			if (outputs[ch]) memset(outputs[ch], 0, numSamples * sizeof(float));
 		return;
@@ -47,26 +45,16 @@ void GeneratorProcessor::processAudioBlock(float** inputs, float** outputs,
 
 	if (bridge.Work(numSamples, WM_WRITE)) {
 		if (audio->hasOutput) {
-			static int gotOutputLog = 0;
-			if (gotOutputLog++ < 3) {
-				char dbg[128];
-				snprintf(dbg, sizeof(dbg), "[BuzzBridge] processAudio: hasOutput=1 L[0]=%f\n", audio->outputLeft[0]);
-				OutputDebugStringA(dbg);
-			}
 			for (int32 i = 0; i < numSamples; i++) {
 				outputs[0][i] = BuzzSampleToVst3(audio->outputLeft[i]);
 				if (numOutputChannels >= 2)
 					outputs[1][i] = BuzzSampleToVst3(audio->outputRight[i]);
 			}
 		} else {
-			static int noOutputLog = 0;
-			if (noOutputLog++ < 3) OutputDebugStringA("[BuzzBridge] processAudio: Work OK but hasOutput=0\n");
 			for (int32 ch = 0; ch < numOutputChannels; ch++)
 				if (outputs[ch]) memset(outputs[ch], 0, numSamples * sizeof(float));
 		}
 	} else {
-		static int workFailLog = 0;
-		if (workFailLog++ < 3) OutputDebugStringA("[BuzzBridge] processAudio: Work() FAILED\n");
 		for (int32 ch = 0; ch < numOutputChannels; ch++)
 			if (outputs[ch]) memset(outputs[ch], 0, numSamples * sizeof(float));
 	}

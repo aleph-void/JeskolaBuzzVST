@@ -33,7 +33,7 @@ jobs:
         run: ctest --test-dir build32 -C Release --output-on-failure
 
       - name: Configure 64-bit
-        run: cmake -B build64 -G "Visual Studio 17 2022" -A x64
+        run: cmake -B build64 -G "Visual Studio 17 2022" -A x64 -DBUZZ_TEST_BRIDGE_DIR=build32/bin/Release
 
       - name: Build 64-bit plugin
         run: cmake --build build64 --config Release --target BuzzBridge

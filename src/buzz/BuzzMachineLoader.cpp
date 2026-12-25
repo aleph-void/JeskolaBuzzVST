@@ -171,6 +171,8 @@ bool BuzzMachineLoader::Load(const char* dllPath)
 
 bool BuzzMachineLoader::InitMachine()
 {
+	callbacks.ResetAudioFrame();
+	masterInfo.PosInTick = 0;
 	OutputDebugStringA("[BuzzBridgeHost32] *** InitMachine ENTERED ***\n");
 	if (!hDll || !fnCreateMachine || !pInfo) {
 		OutputDebugStringA("[BuzzBridgeHost32] InitMachine: missing hDll/fnCreateMachine/pInfo\n");
@@ -328,6 +330,8 @@ void BuzzMachineLoader::StopMachine()
 			pMachine->Stop();
 		});
 	}
+	callbacks.ResetAudioFrame();
+	masterInfo.PosInTick = 0;
 }
 
 void BuzzMachineLoader::Unload()
@@ -375,6 +379,15 @@ void BuzzMachineLoader::Unload()
 	loadedPath.clear();
 	faulted = false;
 	callbacks.machineInfo = nullptr;
+}
+
+void BuzzMachineLoader::BeginTick(int samplesPerTick)
+{
+	masterInfo.PosInTick = 0;
+	if (samplesPerTick > 0) {
+		masterInfo.SamplesPerTick = samplesPerTick;
+		masterInfo.TicksPerSec = (float)masterInfo.SamplesPerSec / samplesPerTick;
+	}
 }
 
 void BuzzMachineLoader::UpdateMasterInfo(double bpm, double sampleRate, int ticksPerBeat)

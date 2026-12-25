@@ -12,6 +12,9 @@
 #include <cmath>
 #include <cstring>
 #include <vector>
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <xmmintrin.h>
+#endif
 
 namespace BuzzVst {
 
@@ -67,8 +70,14 @@ public:
 	BuzzResampler() = default;
 
 	void init(double srcRate, double dstRate) {
-		ratio_ = srcRate / dstRate;
-		phase_ = 0.0;
+		// Store the phase as a rational number. Integer steps keep the
+		// predictor and renderer in lockstep even at exact rate boundaries.
+		// Whole microhertz fit exactly in a double for the supported rates
+		// and avoid a 64-bit integer conversion per sample on Win32.
+		step_ = std::round(srcRate * 1.e6);
+		period_ = std::round(dstRate * 1.e6);
+		invPeriod_ = 1.0 / period_;
+		phase_ = 0;
 		pendingInput_.clear();
 		memset(hist_, 0, sizeof(hist_));
 		active_ = true;
@@ -93,7 +102,7 @@ public:
 	}
 
 	void reset() {
-		phase_ = 0.0;
+		phase_ = 0;
 		pendingInput_.clear();
 		memset(hist_, 0, sizeof(hist_));
 		if (antiAlias_) { aa1_.reset(); aa2_.reset(); }
@@ -101,20 +110,14 @@ public:
 	}
 
 	bool isActive() const { return active_; }
+	void reserveInput(int samples) { pendingInput_.reserve(samples); }
 
-	// Use the same phase progression as process(), including its initial
-	// history delay. Independent block rounding can drop or invent samples.
+	// Consumption comes before each phase increment, so only the first
+	// outputLen - 1 steps contribute. Also maps host event offsets to the
+	// machine sample immediately following the corresponding output prefix.
 	int inputSamplesRequired(int outputLen) const {
-		double phase = phase_;
-		int required = 0;
-		for (int o = 0; o < outputLen; ++o) {
-			while (phase >= 1.0) {
-				++required;
-				phase -= 1.0;
-			}
-			phase += ratio_;
-		}
-		return required;
+		if (outputLen <= 0) return 0;
+		return (int)((phase_ + (outputLen - 1) * step_) / period_);
 	}
 
 	// Accept an entire source block and retain its unused tail for the next
@@ -133,20 +136,27 @@ public:
 	int process(const float* input, int inputLen, float* output, int outputLen) {
 		int inPos = 0;
 
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+		// Recursive filters can spend an entire silent passage processing
+		// subnormal tails. Limit flush-to-zero to our own DSP.
+		const unsigned csr = _mm_getcsr();
+		if (!(csr & _MM_FLUSH_ZERO_ON)) _mm_setcsr(csr | _MM_FLUSH_ZERO_ON);
+#endif
+
 		for (int o = 0; o < outputLen; o++) {
 			// Consume input samples as the phase crosses integer boundaries
-			while (phase_ >= 1.0) {
+			while (phase_ >= period_) {
 				float s = (inPos < inputLen) ? input[inPos++] : 0.0f;
 				if (antiAlias_) { s = aa1_.process(s); s = aa2_.process(s); }
 				hist_[0] = hist_[1];
 				hist_[1] = hist_[2];
 				hist_[2] = hist_[3];
 				hist_[3] = s;
-				phase_ -= 1.0;
+				phase_ -= period_;
 			}
 
 			// Cubic Hermite (Catmull-Rom) interpolation at fractional position
-			float t  = (float)phase_;
+			float t  = (float)(phase_ * invPeriod_);
 			float c0 = hist_[1];
 			float c1 = 0.5f * (hist_[2] - hist_[0]);
 			float c2 = hist_[0] - 2.5f * hist_[1] + 2.0f * hist_[2] - 0.5f * hist_[3];
@@ -158,22 +168,25 @@ public:
 
 			output[o] = sample;
 
-			phase_ += ratio_;
+			phase_ += step_;
 		}
 
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+		if (!(csr & _MM_FLUSH_ZERO_ON)) _mm_setcsr(csr);
+#endif
 		return inPos;
 	}
 
 private:
-	double ratio_  = 1.0;
-	double phase_  = 0.0;
+	double step_ = 1, period_ = 1, phase_ = 0;
+	double invPeriod_ = 1.0;
 	std::vector<float> pendingInput_;
 	float  hist_[4] = {};
 	bool   active_    = false;
 	bool   antiAlias_ = false;   // downsampling: pre-interpolation lowpass
 	bool   antiImage_ = false;   // upsampling: post-interpolation lowpass
-	Biquad aa1_, aa2_;           // anti-alias (4th-order Butterworth)
-	Biquad ai1_, ai2_;           // anti-imaging (4th-order Butterworth)
+	Biquad aa1_{}, aa2_{};       // anti-alias (4th-order Butterworth)
+	Biquad ai1_{}, ai2_{};       // anti-imaging (4th-order Butterworth)
 };
 
 } // namespace BuzzVst

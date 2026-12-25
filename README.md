@@ -336,10 +336,10 @@ Linux sweep matches Windows machine-for-machine; compare
 
 ## Running Tests
 
-Tests run against the 32-bit build (where Buzz machine DLLs can be loaded directly):
+The Win32 build runs the direct loader and processor suites.
 
 ```bash
-cmake --build build32 --config Release --target BuzzBridgeTests
+cmake --build build32 --config Release --target BuzzBridgeTests BuzzProcessorTests BuzzBridgeHost32
 ctest --test-dir build32 -C Release --output-on-failure
 ```
 
@@ -349,7 +349,10 @@ Or run the test executable directly:
 build32\bin\Release\BuzzBridgeTests.exe
 ```
 
-The test suite includes 173 tests covering parameter layout, value mapping, oscillator tables, host callbacks, MIDI note/velocity/CC conversion, gear directory scanning, and integration tests that load real Buzz machine DLLs.
+The [performance audit and implementation plan](docs/performance-audit.md) includes
+commands for testing the x64 plugin through the real Win32 bridge and running the
+optional callback benchmark. The timing tests use a deterministic test machine
+and require no installed Gear library.
 
 ## Usage
 
@@ -374,11 +377,11 @@ Buzz machine DLLs are 32-bit and cannot be loaded into a 64-bit process. BuzzBri
 
   Communication:
     Named Pipe ──── commands, parameters, MIDI, state
-    Shared Memory ─ audio buffers (zero-copy)
+    Shared Memory ─ audio buffers
 ```
 
 - The 64-bit plugin spawns `BuzzBridgeHost32.exe` as a hidden child process the first time a machine is loaded
-- Commands (load DLL, tick, set parameters, MIDI events) are sent over a named pipe
+- The plugin batches MIDI, tick and render commands on one ordered byte pipe
 - Audio data is transferred via shared memory for minimal latency
 - The bridge host handles the 256-sample chunking required by Buzz machines internally
 - If the bridge process crashes (due to a buggy machine), the DAW process is unaffected
@@ -418,7 +421,7 @@ src/
   common/
     SEHGuard.h                    __try/__except crash protection
 installer/                      Inno Setup installer script
-tests/                          173 unit and integration tests
+tests/                          Unit tests, timing fixture and callback benchmark
 sdk/                            Steinberg VST3 SDK (git submodule)
 ```
 

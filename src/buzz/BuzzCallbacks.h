@@ -15,6 +15,10 @@ class BuzzCallbacks : public CMICallbacks {
 public:
 	BuzzCallbacks();
 	~BuzzCallbacks();
+	void ResetAudioFrame() { audioFrame = 0; }
+	void AdvanceAudioFrame(int count) {
+		audioFrame = (int)(((unsigned)audioFrame + (unsigned)count) & 0x7fffffffU);
+	}
 
 	// Wave-related - return null/safe defaults
 	CWaveInfo const *GetWave(int const i) override;

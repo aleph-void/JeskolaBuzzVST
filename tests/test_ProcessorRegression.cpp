@@ -1,7 +1,9 @@
 #include "TestFramework.h"
 #include "vst3/BuzzProcessor.h"
+#include "vst3/EffectProcessor.h"
 #include "vst3/BuzzController.h"
 #include "public.sdk/source/vst/hosting/hostclasses.h"
+#include "public.sdk/source/vst/hosting/parameterchanges.h"
 #include <algorithm>
 
 using namespace BuzzVst;
@@ -38,8 +40,11 @@ protected:
 	void processAudioBlock(float** inputs, float** outputs, int32, int32, int32 count) override {
 		for (int i = 0; i < count; ++i, ++sourcePosition) {
 			for (int ch = 0; ch < 2; ++ch) {
+				// Start mono, diverge mid-block, then return to mono. The right
+				// converter must inherit the prefix and retain its own later tail.
+				int harmonic = sourcePosition >= 4099 && sourcePosition < 6147 ? ch + 1 : 1;
 				outputs[ch][i] = (inputs && inputs[ch]) ? inputs[ch][i] :
-					(float)sin(sourcePosition * (ch + 1) * 0.142);
+					(float)sin(sourcePosition * harmonic * 0.142);
 			}
 		}
 	}
@@ -168,4 +173,82 @@ TEST(ProcessorRegression, BufferedResamplerResetDiscardsPreviousInput) {
 	std::fill(std::begin(input), std::end(input), 0.0f);
 	resampler.processBuffered(input, 128, output, 50);
 	for (int i = 0; i < 50; ++i) ASSERT_EQ(output[i], 0.0f);
+}
+
+TEST(ProcessorRegression, ResamplerPredictsExactConsumption) {
+	for (double rate : {22050., 44100., 48000., 88200., 96000., 192000., 47999.5}) {
+		BuzzResampler converter;
+		converter.init(44100, rate);
+		float input[1024]{}, output[512]{};
+		int host = 0, machine = 0;
+		for (int n = 0; n < 500; ++n) {
+			for (int size : {0, 1, 2, 37, 127, 512}) {
+				int required = converter.inputSamplesRequired(size);
+				ASSERT_EQ(required, converter.process(input, 1024, output, size));
+				host += size;
+				machine += required;
+				if (host > 0) ASSERT_EQ(machine, (int)((host - 1) * 44100. / rate));
+			}
+		}
+	}
+}
+
+TEST(ProcessorRegression, AudioPositionAdvancesAndResets) {
+	BuzzMachineLoader machine;
+	auto* callbacks = machine.GetCallbacks();
+	machine.BeginTick(5512);
+	machine.AdvanceAudio(125);
+	machine.AdvanceAudio(15);
+	ASSERT_EQ(callbacks->GetAudioFrame(), 140);
+	ASSERT_EQ(callbacks->GetPlayPos(), 140);
+	ASSERT_EQ(callbacks->GetWritePos(), 140);
+	ASSERT_EQ(machine.GetMasterInfo()->PosInTick, 140);
+	machine.BeginTick(5513);
+	ASSERT_EQ(machine.GetMasterInfo()->PosInTick, 0);
+	ASSERT_EQ(machine.GetMasterInfo()->SamplesPerTick, 5513);
+	ASSERT_EQ(callbacks->GetAudioFrame(), 140);
+	machine.StopMachine();
+	ASSERT_EQ(callbacks->GetAudioFrame(), 0);
+}
+
+TEST(ProcessorRegression, InPlaceMonoBypassIsDryAtHostOffsets) {
+	class BypassEffect : public EffectProcessor {
+	public:
+		BypassEffect() { machineType = MT_EFFECT; machineReady = true; }
+	protected:
+		void processAudioBlock(float** inputs, float** outputs, int32 ins, int32 outs, int32 n) override {
+			if (bBypass) EffectProcessor::processAudioBlock(inputs, outputs, ins, outs, n);
+			else for (int ch = 0; ch < outs; ++ch) std::fill_n(outputs[ch], n, 0.f);
+		}
+	};
+	for (double rate : {22050., 44100., 48000., 192000.}) {
+		BypassEffect effect;
+		ProcessSetup setup{};
+		setup.sampleRate = rate;
+		setup.maxSamplesPerBlock = 512;
+		ASSERT_EQ(effect.setupProcessing(setup), kResultOk);
+		float left[512], right[512]{};
+		for (int i = 0; i < 512; ++i) left[i] = (float)(i + 1) / 512;
+		float* channels[] = {left, right};
+		AudioBusBuffers input{}, output{};
+		input.channelBuffers32 = output.channelBuffers32 = channels;
+		input.numChannels = 1;
+		output.numChannels = 2;
+		ParameterChanges changes;
+		int32 index = 0;
+		auto* queue = changes.addParameterData(kBypassParamID, index);
+		queue->addPoint(19, 1., index);
+		queue->addPoint(401, 0., index);
+		ProcessData data{};
+		data.numSamples = 512;
+		data.numInputs = data.numOutputs = 1;
+		data.inputs = &input;
+		data.outputs = &output;
+		data.inputParameterChanges = &changes;
+		ASSERT_EQ(effect.process(data), kResultOk);
+		for (int i = 19; i < 401; ++i) {
+			ASSERT_EQ(left[i], (float)(i + 1) / 512);
+			ASSERT_EQ(right[i], left[i]);
+		}
+	}
 }

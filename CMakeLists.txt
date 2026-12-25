@@ -166,6 +166,7 @@ add_executable(BuzzProcessorTests
     ${BUZZ_SOURCES}
     ${BRIDGE_SOURCES}
     src/vst3/BuzzProcessor.cpp
+    src/vst3/EffectProcessor.cpp
     src/vst3/BuzzController.cpp
     src/vst3/BuzzPluginView.cpp
     src/vst3/GearScanner.cpp
@@ -184,6 +185,22 @@ if(BUZZVST_64BIT)
 endif()
 set_target_properties(BuzzProcessorTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 add_test(NAME BuzzProcessorTests COMMAND BuzzProcessorTests)
+
+# Exercise the real machine ABI on Windows without installing a Gear library.
+# The x64 runner can use the same fixture through the matching Win32 host.
+set(BUZZ_TEST_BRIDGE_DIR "" CACHE PATH "Directory with Win32 test machine and BuzzBridgeHost32.exe")
+if(MSVC AND NOT BUZZVST_64BIT)
+    add_library(BuzzTimingMachine MODULE tests/TimingMachine.cpp)
+    target_include_directories(BuzzTimingMachine PRIVATE src)
+    set_target_properties(BuzzTimingMachine PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+    add_dependencies(BuzzProcessorTests BuzzTimingMachine)
+    set(BUZZ_TEST_BRIDGE_DIR "$<TARGET_FILE_DIR:BuzzTimingMachine>")
+endif()
+if(BUZZ_TEST_BRIDGE_DIR)
+    target_sources(BuzzProcessorTests PRIVATE tests/test_MachineTiming.cpp src/vst3/GeneratorProcessor.cpp
+        sdk/public.sdk/source/common/memorystream.cpp)
+    target_compile_definitions(BuzzProcessorTests PRIVATE BUZZ_TEST_BRIDGE_DIR="${BUZZ_TEST_BRIDGE_DIR}")
+endif()
 
 if(NOT BUZZVST_64BIT)
     enable_testing()
