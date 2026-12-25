@@ -63,13 +63,15 @@ bool BridgeClient::Start(const std::string& hostExePath)
 	// Wait for the pipe to become available.
 	// The host process needs time to start up and create the pipe.
 	// WaitNamedPipe only works if the pipe already exists, so we poll
-	// with CreateFile attempts + Sleep.
+	// with CreateFile attempts and a short wait on the child process.
 	std::string pipeName = BridgePipeName(sessionId);
 	snprintf(dbg, sizeof(dbg), "[BuzzBridge64] Waiting for pipe: %s\n", pipeName.c_str());
 	OutputDebugStringA(dbg);
 
 	HANDLE hPipe = INVALID_HANDLE_VALUE;
-	for (int attempt = 0; attempt < 100; attempt++) { // up to 10 seconds
+	const ULONGLONG started = GetTickCount64();
+	DWORD delayMs = 1;
+	for (int attempt = 0; GetTickCount64() - started < 10000; ++attempt) {
 		hPipe = CreateFileA(
 			pipeName.c_str(),
 			GENERIC_READ | GENERIC_WRITE,
@@ -91,18 +93,10 @@ bool BridgeClient::Start(const std::string& hostExePath)
 			break;
 		}
 
-		// Check if process died
-		DWORD exitCode = 0;
-		if (GetExitCodeProcess(hProcess, &exitCode) && exitCode != STILL_ACTIVE) {
-			snprintf(dbg, sizeof(dbg), "[BuzzBridge64] Host process exited with code %lu\n", exitCode);
-			OutputDebugStringA(dbg);
-			processRunning = false;
-			CloseHandle(hProcess);
-			hProcess = nullptr;
-			return false;
-		}
-
-		Sleep(100);
+		// A fixed 100 ms sleep kept a ready machine muted during startup.
+		// Back off for slow loaders and wake immediately if the child exits.
+		if (WaitForSingleObject(hProcess, delayMs) != WAIT_TIMEOUT) break;
+		if (delayMs < 64) delayMs *= 2;
 	}
 
 	if (hPipe == INVALID_HANDLE_VALUE) {
@@ -115,21 +109,10 @@ bool BridgeClient::Start(const std::string& hostExePath)
 	SetNamedPipeHandleState(hPipe, &mode, nullptr, nullptr);
 	pipe.SetHandle(hPipe);
 
-	// Open shared memory
-	std::string shmName = BridgeSharedMemName(sessionId);
-	if (!sharedMem.Open(shmName, sizeof(BridgeSharedAudio))) {
-		OutputDebugStringA("[BuzzBridge64] Failed to open shared memory\n");
-		Stop();
-		return false;
-	}
-
-	// Note: fast work path (event signaling) was removed because it causes
-	// race conditions between Tick (pipe thread) and Work (event thread).
-	// All commands go through the pipe which serializes them on one thread.
-
-	// Verify connection with a ping
-	if (!Ping()) {
-		OutputDebugStringA("[BuzzBridge64] Ping failed\n");
+	// The host creates the pipe before the audio mapping. A ping confirms
+	// that it has finished initialization, even when we connected immediately.
+	if (!Ping() || !sharedMem.Open(BridgeSharedMemName(sessionId), sizeof(BridgeSharedAudio))) {
+		OutputDebugStringA("[BuzzBridge64] Bridge initialization failed\n");
 		Stop();
 		return false;
 	}
@@ -140,17 +123,14 @@ bool BridgeClient::Start(const std::string& hostExePath)
 void BridgeClient::Stop()
 {
 	if (pipe.IsValid()) {
-		// Try graceful shutdown
+		// Do not wait on a synchronous pipe read before the timed process wait.
 		pipe.SendCommand(kCmdShutdown);
-		BridgeRespHeader resp;
-		pipe.ReadResponse(resp); // best-effort
 	}
 
 	pipe.Close();
 	sharedMem.Close();
-	if (hWorkReady) { CloseHandle(hWorkReady); hWorkReady = nullptr; }
-	if (hWorkDone) { CloseHandle(hWorkDone); hWorkDone = nullptr; }
-	fastWorkEnabled = false;
+	batching = false;
+	queuedBytes = queuedCommands = 0;
 
 	if (hProcess) {
 		// Wait briefly for graceful exit
@@ -164,9 +144,52 @@ void BridgeClient::Stop()
 	processRunning = false;
 }
 
+bool BridgeClient::FlushAudioCommands()
+{
+	if (!queuedCommands) return true;
+	const int count = queuedCommands;
+	const uint32_t bytes = queuedBytes;
+	queuedCommands = queuedBytes = 0;
+	BridgeRespHeader replies[kMaxQueuedCommands];
+	if (!pipe.WriteAll(commands, bytes) || !pipe.ReadAll(replies, count * sizeof(BridgeRespHeader))) {
+		// A partial batch cannot be retried on the same byte stream.
+		pipe.Close();
+		processRunning = false;
+		return false;
+	}
+	for (int i = 0; i < count; ++i) {
+		if (replies[i].resp != kRespOk) return false;
+	}
+	return true;
+}
+
+bool BridgeClient::EndAudioBlock()
+{
+	batching = false;
+	return FlushAudioCommands();
+}
+
 bool BridgeClient::SendAndWaitOk(BridgeCommand cmd, const void* payload, uint32_t payloadSize)
 {
 	if (!pipe.IsValid()) return false;
+	if (batching) {
+		// The pipe is a byte stream. Keep the existing command framing and
+		// response order, but avoid a round trip for every note and tick.
+		const BridgeCmdHeader header{cmd, payloadSize};
+		const size_t bytes = sizeof(header) + payloadSize;
+		if (queuedCommands == kMaxQueuedCommands || queuedBytes + bytes > sizeof(commands)) {
+			if (!FlushAudioCommands()) return false;
+		}
+		if (bytes <= sizeof(commands)) {
+			memcpy(commands + queuedBytes, &header, sizeof(header));
+			queuedBytes += sizeof(header);
+			if (payloadSize) memcpy(commands + queuedBytes, payload, payloadSize);
+			queuedBytes += payloadSize;
+			++queuedCommands;
+			return cmd != kCmdWork || FlushAudioCommands();
+		}
+		// Large initial parameter snapshots use the original synchronous path.
+	}
 	if (!pipe.SendCommand(cmd, payload, payloadSize)) return false;
 
 	BridgeRespHeader resp;
@@ -211,7 +234,6 @@ bool BridgeClient::Tick(const std::vector<BridgeTickParam>& params)
 
 bool BridgeClient::Work(int numSamples, int workMode)
 {
-	// Always use pipe — fast work thread causes race conditions with Tick
 	BridgeWorkCmd wcmd = {};
 	wcmd.numSamples = numSamples;
 	wcmd.workMode = workMode;

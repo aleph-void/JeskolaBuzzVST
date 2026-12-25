@@ -69,9 +69,9 @@ if exist build64\VST3\Release\BuzzBridge.vst3\desktop.ini copy build64\VST3\Rele
 if exist build64\VST3\Release\BuzzBridge.vst3\PlugIn.ico copy build64\VST3\Release\BuzzBridge.vst3\PlugIn.ico %OUTDIR%\
 
 :: Step 5: Build installer (if Inno Setup is available)
-:: Get version from git tag, fall back to "dev"
+:: Use the plugin's configured major.minor.patch version.
 set BUZZ_VERSION=dev
-for /f "tokens=*" %%g in ('git describe --tags --abbrev^=0 2^>nul') do set BUZZ_VERSION=%%g
+for /f "tokens=2-4 delims==." %%g in ('findstr /b "CMAKE_PROJECT_VERSION:STATIC=" build64\CMakeCache.txt') do set BUZZ_VERSION=v%%g.%%h.%%i
 
 set ISCC="%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe"
 if exist %ISCC% (

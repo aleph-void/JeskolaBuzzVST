@@ -14,6 +14,9 @@ namespace BuzzVst {
 
 BuzzProcessor::BuzzProcessor()
 {
+	processContextRequirements.needTempo();
+	blockEvents.reserve(256);
+	automation.reserve(kMaxGlobalParams + kMaxTracks * kMaxTrackParams + 1);
 	memset(workBufLeft, 0, sizeof(workBufLeft));
 	memset(workBufRight, 0, sizeof(workBufRight));
 }
@@ -40,6 +43,7 @@ tresult PLUGIN_API BuzzProcessor::initialize(FUnknown* context)
 
 tresult PLUGIN_API BuzzProcessor::terminate()
 {
+	std::lock_guard<std::recursive_mutex> lock(machineMutex);
 #ifdef BUZZVST_64BIT
 	bridge.Stop();
 #else
@@ -51,12 +55,17 @@ tresult PLUGIN_API BuzzProcessor::terminate()
 
 tresult PLUGIN_API BuzzProcessor::setActive(TBool state)
 {
+	std::lock_guard<std::recursive_mutex> lock(machineMutex);
 	if (state) {
 		if (!dllPath.empty() && !machineReady) {
 			loadBuzzMachine(dllPath);
 		}
-		firstTick = true;
-		samplesUntilNextTick = 0;
+		resetTiming();
+		resamplerOutL.reset();
+		resamplerOutR.reset();
+		resamplerInL.reset();
+		resamplerInR.reset();
+		sharedOutputHistory = true;
 	} else {
 		if (machineReady) {
 #ifdef BUZZVST_64BIT
@@ -72,7 +81,13 @@ tresult PLUGIN_API BuzzProcessor::setActive(TBool state)
 
 tresult PLUGIN_API BuzzProcessor::setupProcessing(ProcessSetup& newSetup)
 {
+	std::lock_guard<std::recursive_mutex> lock(machineMutex);
+	// Keep the phase arithmetic and buffer sizes defined for invalid host setups.
+	if (!std::isfinite(newSetup.sampleRate) || newSetup.sampleRate < 1000 ||
+	    newSetup.sampleRate > 1000000)
+		return kInvalidArgument;
 	tresult result = AudioEffect::setupProcessing(newSetup);
+	if (result != kResultOk) return result;
 
 	// Determine if resampling is needed (host rate differs from Buzz's 44100)
 	updateResamplers();
@@ -86,8 +101,7 @@ tresult PLUGIN_API BuzzProcessor::setupProcessing(ProcessSetup& newSetup)
 		loader.UpdateMasterInfo(125.0, machineRate);
 #endif
 	}
-	// Force re-send on next process() so the machine gets the correct rate
-	lastSentSampleRate = 0;
+	resetTiming();
 
 	return result;
 }
@@ -100,15 +114,29 @@ void BuzzProcessor::updateResamplers()
 		// Output: upsample machine rate (44100) -> host rate
 		resamplerOutL.init(kBuzzMachineRate, processSetup.sampleRate);
 		resamplerOutR.init(kBuzzMachineRate, processSetup.sampleRate);
+		sharedOutputHistory = true;
 		// Input: downsample host rate -> machine rate (44100) - used by effects
 		resamplerInL.init(processSetup.sampleRate, kBuzzMachineRate);
 		resamplerInR.init(processSetup.sampleRate, kBuzzMachineRate);
+
+		// Allow for the starting phase and the unconsumed effect input tail.
+		int host = std::clamp<int>(processSetup.maxSamplesPerBlock, 1, 65536);
+		int machine = (int)std::ceil(host * kBuzzMachineRate / processSetup.sampleRate) + 1;
+		resampleBufOutL.resize(machine);
+		resampleBufOutR.resize(machine);
+		// After rendering, the left input buffer doubles as host-rate scratch
+		// for in-place bypass. No machine reads it during output conversion.
+		resampleBufInL.resize(std::max(host, machine));
+		resampleBufInR.resize(machine);
+		int buffered = host + 2 * (int)std::ceil(processSetup.sampleRate / kBuzzMachineRate) + 2;
+		resamplerInL.reserveInput(buffered);
+		resamplerInR.reserveInput(buffered);
 	}
 }
 
-int BuzzProcessor::computeMachineSamples(int hostSamples)
+int BuzzProcessor::computeMachineSamples(int hostSamples) const
 {
-	return resamplerOutL.inputSamplesRequired(hostSamples);
+	return shouldResample() ? resamplerOutL.inputSamplesRequired(hostSamples) : hostSamples;
 }
 
 tresult PLUGIN_API BuzzProcessor::canProcessSampleSize(int32 symbolicSampleSize)
@@ -121,84 +149,38 @@ tresult PLUGIN_API BuzzProcessor::canProcessSampleSize(int32 symbolicSampleSize)
 
 tresult PLUGIN_API BuzzProcessor::process(ProcessData& data)
 {
-#ifdef BUZZVST_64BIT
-	// Serialize all bridge access on the audio thread against the message
-	// thread. The bridge pipe is not thread-safe — two concurrent writers
-	// (audio thread calling bridge.Work / bridge.Tick, message thread
-	// calling bridge.DescribeValue / bridge.LoadWave / bridge.SetNumTracks
-	// / bridge.SendMidi*) interleave bytes on the pipe and corrupt the
-	// protocol, after which every subsequent call fails. Holding this
-	// lock for the duration of process() forces message-thread bridge
-	// callers to either wait or not run at all during a process call.
-	std::unique_lock<std::recursive_mutex> bridgeLock(bridgeMutex, std::try_to_lock);
-	if (!bridgeLock.owns_lock()) {
-		// Message thread is currently using the bridge (machine load,
-		// preset load, wave load, etc.). Output silence for this block
-		// rather than block the audio thread — we'll catch up on the
-		// next block once the message thread releases the lock.
-		if (data.numOutputs > 0) {
-			for (int32 ch = 0; ch < data.outputs[0].numChannels; ch++) {
-				if (data.outputs[0].channelBuffers32[ch])
-					memset(data.outputs[0].channelBuffers32[ch], 0,
-					       data.numSamples * sizeof(float));
-			}
-			data.outputs[0].silenceFlags =
-				(1ULL << data.outputs[0].numChannels) - 1;
+	if (data.numSamples < 0 || data.numSamples > 65536) return kResultOk;
+	auto silence = [&] {
+		if (data.numSamples == 0 || data.numOutputs <= 0 || !data.outputs) return;
+		auto& bus = data.outputs[0];
+		for (int32 ch = 0; ch < bus.numChannels; ++ch) {
+			if (bus.channelBuffers32 && bus.channelBuffers32[ch])
+				memset(bus.channelBuffers32[ch], 0, data.numSamples * sizeof(float));
 		}
+		bus.silenceFlags = (1ULL << bus.numChannels) - 1;
+	};
+	std::unique_lock<std::recursive_mutex> lock(machineMutex, std::try_to_lock);
+	if (!lock.owns_lock()) {
+		rememberReleases(data.inputEvents);
+		silence();
 		return kResultOk;
 	}
 
-#endif
-
-	// Process parameter changes
-	if (data.inputParameterChanges) {
-		processParameterChanges(data.inputParameterChanges);
+	const bool startBypass = bBypass;
+	const auto bypassStart = processParameterChanges(data.inputParameterChanges);
+	if (data.numSamples == 0 || data.numOutputs == 0 || !data.outputs ||
+	    !machineReady || loader.IsFaulted() || data.outputs[0].numChannels < 1 ||
+	    !data.outputs[0].channelBuffers32 || !data.outputs[0].channelBuffers32[0]) {
+		// Hosts can flush parameters without providing any audio buffers.
+		applyParameterChanges(INT32_MAX);
+		silence();
+		return kResultOk;
 	}
 
-	// Sanity check numSamples.  This is the VST3 process buffer limit,
-	// not the bridge limit (kBridgeMaxSamples).  65536 is generous but
-	// intentional: the host controls this value and some hosts use large
-	// buffer sizes.
-	if (data.numSamples <= 0 || data.numSamples > 65536)
-		return kResultOk;
-
-	// Collect this block's MIDI events. They are applied at their sample
-	// offsets inside the chunk loop below; note events force an immediate
-	// tick there instead of waiting for the tempo-derived tick countdown
-	// (which caused tempo-dependent note latency of up to one tick).
 	collectMidiEvents(data.inputEvents);
-
-	// Update timing from transport
-	if (data.processContext) {
-		updateMasterInfo(data.processContext);
-	}
-
-	if (!machineReady || loader.IsFaulted()) {
-		static int silenceLogCount = 0;
-		if (silenceLogCount < 3) {
-			char dbg[128];
-			snprintf(dbg, sizeof(dbg), "[BuzzBridge] process: silence (machineReady=%d faulted=%d)\n",
-				(int)machineReady, (int)loader.IsFaulted());
-			OutputDebugStringA(dbg);
-			silenceLogCount++;
-		}
-		// No machine loaded - output silence
-		if (data.numOutputs > 0) {
-			for (int32 ch = 0; ch < data.outputs[0].numChannels; ch++) {
-				memset(data.outputs[0].channelBuffers32[ch], 0,
-				       data.numSamples * sizeof(float));
-			}
-			data.outputs[0].silenceFlags = (1ULL << data.outputs[0].numChannels) - 1;
-		}
-		return kResultOk;
-	}
-
-	// Get output buffer info
-	if (data.numOutputs == 0)
-		return kResultOk;
-
 	float** hostOutputs = data.outputs[0].channelBuffers32;
-	int32 numOutputChannels = data.outputs[0].numChannels;
+	int32 numOutputChannels = std::min<int32>(2, data.outputs[0].numChannels);
+	if (numOutputChannels == 2 && !hostOutputs[1]) numOutputChannels = 1;
 
 	float** hostInputs = nullptr;
 	int32 numInputChannels = 0;
@@ -219,7 +201,7 @@ tresult PLUGIN_API BuzzProcessor::process(ProcessData& data)
 	if (shouldResample()) {
 		machineSamples = computeMachineSamples(data.numSamples);
 
-		// Ensure intermediate buffers are large enough
+		// Fallback for hosts exceeding their negotiated maximum.
 		int bufferSamples = std::max(1, machineSamples);
 		if ((int)resampleBufOutL.size() < bufferSamples) {
 			resampleBufOutL.resize(bufferSamples);
@@ -232,7 +214,7 @@ tresult PLUGIN_API BuzzProcessor::process(ProcessData& data)
 
 		// Downsample host inputs for effects
 		if (hostInputs && numInputChannels > 0 && hostInputs[0]) {
-			if ((int)resampleBufInL.size() < bufferSamples) {
+			if ((int)resampleBufInR.size() < bufferSamples) {
 				resampleBufInL.resize(bufferSamples);
 				resampleBufInR.resize(bufferSamples);
 			}
@@ -256,156 +238,48 @@ tresult PLUGIN_API BuzzProcessor::process(ProcessData& data)
 	int32 samplesRemaining = processSamples;
 	int32 offset = 0;
 
-	// --- Chunk loop diagnostics for effects ---
-	{
-		static int chunkDiagCounter = 0;
-		if (machineType == MT_EFFECT && (chunkDiagCounter == 0 || chunkDiagCounter % 500 == 0)) {
-			char dbg[512];
-			snprintf(dbg, sizeof(dbg),
-				"[BuzzBridgeEffect CHUNK] hostSamples=%d processSamples=%d shouldResample=%d "
-				"samplesUntilNextTick=%d firstTick=%d hostRate=%.0f\n",
-				data.numSamples, processSamples, (int)shouldResample(),
-				samplesUntilNextTick, (int)firstTick, processSetup.sampleRate);
-			OutputDebugStringA(dbg);
-		}
-		chunkDiagCounter++;
-	}
-
-	// Compute samples per tick (at machine rate when resampling)
-	int32 samplesPerTick;
-#ifdef BUZZVST_64BIT
-	{
-		double bpm = 125.0;
-		if (data.processContext && (data.processContext->state & ProcessContext::kTempoValid))
-			bpm = data.processContext->tempo;
-		if (bpm < 16) bpm = 125;
-		int tpb = 4;
-		double rate = shouldResample() ? kBuzzMachineRate : processSetup.sampleRate;
-		samplesPerTick = (int32)((60.0 * rate) / (bpm * tpb));
-		if (samplesPerTick < 1) samplesPerTick = 1;
-	}
-#else
-	samplesPerTick = loader.GetMasterInfo()->SamplesPerTick;
-#endif
-
-	// Map host-rate event offsets into the (possibly machine-rate) chunk
-	// timeline used by the loop below.
-	double eventOffsetScale = 1.0;
-	if (shouldResample() && data.numSamples > 0)
-		eventOffsetScale = (double)processSamples / (double)data.numSamples;
 	size_t nextEventIdx = 0;
-
-	while (samplesRemaining > 0) {
-		// Apply MIDI events that fall at (or before) the current position.
-		// A note event zeroes the tick countdown so the tick fires right
-		// here, at the note's offset, instead of up to a full tick later.
-		while (nextEventIdx < blockEvents.size()) {
-			int32 evOffset = (int32)(blockEvents[nextEventIdx].sampleOffset * eventOffsetScale);
-			if (evOffset > offset) break;
-			if (applyMidiEvent(blockEvents[nextEventIdx]))
-				samplesUntilNextTick = 0;
-			nextEventIdx++;
-		}
-
-		// Fire a tick if needed
-		if (samplesUntilNextTick <= 0 || firstTick) {
-
+	int32 nextBypass = 0;
+	int32 maxChunk = MAX_BUFFER_LENGTH;
 #ifdef BUZZVST_64BIT
-			// Build tick params for bridge
-			std::vector<BridgeTickParam> tickParams;
-			for (int i = 0; i < (int)currentGlobalValues.size(); i++) {
-				if (i < (int)globalParamChanged.size() && globalParamChanged[i]) {
-					BridgeTickParam tp = {i, currentGlobalValues[i]};
-					tickParams.push_back(tp);
-					globalParamChanged[i] = false;
-				} else if (firstTick) {
-					BridgeTickParam tp = {i, currentGlobalValues[i]};
-					tickParams.push_back(tp);
-				}
-			}
-			for (int t = 0; t < numTracks && t < (int)currentTrackValues.size(); t++) {
-				auto& tv = currentTrackValues[t];
-				auto& tp = trackParamChanged[t];
-				for (int i = 0; i < (int)tv.size(); i++) {
-					if (i < (int)tp.size() && tp[i]) {
-						BridgeTickParam btp = {1000 + t * (int)numTrackParams + i, tv[i]};
-						tickParams.push_back(btp);
-						tp[i] = false;
-					} else if (firstTick) {
-						BridgeTickParam btp = {1000 + t * (int)numTrackParams + i, tv[i]};
-						tickParams.push_back(btp);
-					}
-				}
-			}
-			BridgeTickParam sentinel = {-1, 0};
-			tickParams.push_back(sentinel);
-			bridge.Tick(tickParams);
-#else
-			// Direct 32-bit tick
-			auto* machine = loader.GetMachine();
-			auto* layout = loader.GetParamLayout();
-			auto* info = loader.GetInfo();
-
-			if (machine && machine->GlobalVals && layout) {
-				layout->WriteAllNoValues(machine->GlobalVals);
-
-				auto& globalSlots = layout->GetGlobalSlots();
-				for (int i = 0; i < (int)globalSlots.size(); i++) {
-					if (i < (int)globalParamChanged.size() && globalParamChanged[i]) {
-						layout->WriteGlobalParam(machine->GlobalVals, i, currentGlobalValues[i]);
-						globalParamChanged[i] = false;
-					} else if (firstTick && (globalSlots[i].param->Flags & MPF_STATE)) {
-						layout->WriteGlobalParam(machine->GlobalVals, i, currentGlobalValues[i]);
-					}
-				}
-
-				if (machine->TrackVals && info->numTrackParameters > 0 && numTracks > 0) {
-					layout->WriteTrackAllNoValues(machine->TrackVals, numTracks);
-
-					auto& trackSlots = layout->GetTrackSlots();
-					for (int t = 0; t < numTracks && t < (int)currentTrackValues.size(); t++) {
-						auto& tv = currentTrackValues[t];
-						auto& tp = trackParamChanged[t];
-						for (int i = 0; i < (int)trackSlots.size() && i < (int)tv.size(); i++) {
-							if (tp[i]) {
-								layout->WriteTrackParam(machine->TrackVals, t, i, tv[i]);
-								tp[i] = false;
-							} else if (firstTick && (trackSlots[i].param->Flags & MPF_STATE)) {
-								layout->WriteTrackParam(machine->TrackVals, t, i, tv[i]);
-							}
-						}
-					}
-				}
-			}
-
-			if (machine) {
-				SEH_Call([&]() { machine->Tick(); });
-			}
-
-			loader.GetMasterInfo()->PosInTick = 0;
+	// The host subdivides generator requests into 256-sample machine calls.
+	// Keep effects at 256 so each false Work result can pass its own input through.
+	if (machineType == MT_GENERATOR) maxChunk = kBridgeMaxSamples;
+	bridge.BeginAudioBlock();
 #endif
-			samplesUntilNextTick = samplesPerTick;
-			firstTick = false;
+	updateMasterInfo(data.processContext);
+	replayReleases();
+	while (samplesRemaining > 0) {
+		// Give a coincident note-on/off one machine sample of gate, including
+		// when that sample was the last one of the previous host block.
+		if (pendingNoteOff && !noteOnPending) {
+			pendingNoteOff = false;
+			writeNoteToParams(NOTE_OFF);
+			eventTick = true;
+		}
+
+		const bool gridTick = firstTick || samplesUntilNextTick < 1.0;
+		if (gridTick || eventTick || offset >= nextBypass ||
+		    (nextEventIdx < blockEvents.size() && blockEvents[nextEventIdx].event.sampleOffset <= offset))
+			nextBypass = applyParameterChanges(offset);
+		while (nextEventIdx < blockEvents.size() && blockEvents[nextEventIdx].event.sampleOffset <= offset)
+			eventTick |= applyMidiEvent(blockEvents[nextEventIdx++].event);
+
+		// An immediate MIDI tick must not postpone the next tempo tick.
+		if (gridTick || eventTick) {
+			if (firstTick) samplesUntilNextTick = 0;
+			if (gridTick) samplesUntilNextTick += tickPeriod;
+			dispatchTick((int)(gridTick ? samplesUntilNextTick : tickPeriod));
+			firstTick = eventTick = noteOnPending = false;
 			stateJustRestored = false;
-
-			// Apply deferred note-off (from a short gate where note-off arrived
-			// before the note-on was ticked)
-			if (pendingNoteOff) {
-				pendingNoteOff = false;
-				writeNoteToParams(NOTE_OFF);
-			}
 		}
 
-		int32 blockSize = std::min(samplesRemaining, samplesUntilNextTick);
-		blockSize = std::min(blockSize, (int32)MAX_BUFFER_LENGTH);
-
-		// Stop at the next event so it gets applied at its exact position
-		if (nextEventIdx < blockEvents.size()) {
-			int32 evOffset = (int32)(blockEvents[nextEventIdx].sampleOffset * eventOffsetScale);
-			int32 toEvent = evOffset - offset;
-			if (toEvent > 0 && toEvent < blockSize)
-				blockSize = toEvent;
-		}
+		int32 blockSize = std::min(samplesRemaining, (int32)samplesUntilNextTick);
+		blockSize = std::min(blockSize, maxChunk);
+		if (pendingNoteOff) blockSize = 1;
+		if (nextEventIdx < blockEvents.size())
+			blockSize = std::min(blockSize, blockEvents[nextEventIdx].event.sampleOffset - offset);
+		blockSize = std::min(blockSize, nextBypass - offset);
 
 		// Set up offset pointers for this chunk
 		float* chunkInputs[2] = { nullptr, nullptr };
@@ -413,7 +287,7 @@ tresult PLUGIN_API BuzzProcessor::process(ProcessData& data)
 
 		if (inputs) {
 			for (int32 ch = 0; ch < std::min(numInputChannels, (int32)2); ch++) {
-				chunkInputs[ch] = inputs[ch] + offset;
+				if (inputs[ch]) chunkInputs[ch] = inputs[ch] + offset;
 			}
 		}
 		for (int32 ch = 0; ch < std::min(numOutputChannels, (int32)2); ch++) {
@@ -428,25 +302,22 @@ tresult PLUGIN_API BuzzProcessor::process(ProcessData& data)
 		samplesRemaining -= blockSize;
 		samplesUntilNextTick -= blockSize;
 #ifndef BUZZVST_64BIT
-		loader.GetMasterInfo()->PosInTick += blockSize;
+		if (!bBypass) loader.AdvanceAudio(blockSize);
 #endif
 	}
 
-	// Apply any events whose scaled offsets landed at/past the end of the
-	// block (offset rounding); a forced tick then fires first thing next block.
-	while (nextEventIdx < blockEvents.size()) {
-		if (applyMidiEvent(blockEvents[nextEventIdx]))
-			samplesUntilNextTick = 0;
-		nextEventIdx++;
-	}
+	// At high host rates some blocks consume no machine samples. Keep
+	// pending note ticks until the first sample of the next nonempty block.
+	applyParameterChanges(INT32_MAX);
+	while (nextEventIdx < blockEvents.size())
+		eventTick |= applyMidiEvent(blockEvents[nextEventIdx++].event);
+#ifdef BUZZVST_64BIT
+	bridge.EndAudioBlock();
+#endif
 
 	// --- Resampling postamble: upsample machine-rate output to host rate ---
-	if (shouldResample()) {
-		resamplerOutL.process(resOutPtrs[0], machineSamples, hostOutputs[0], data.numSamples);
-		if (numOutputChannels >= 2 && hostOutputs[1]) {
-			resamplerOutR.process(resOutPtrs[1], machineSamples, hostOutputs[1], data.numSamples);
-		}
-	}
+	if (shouldResample())
+		writeResampledOutput(data, machineSamples, startBypass, bypassStart);
 
 	data.outputs[0].silenceFlags = 0;
 
@@ -455,89 +326,251 @@ tresult PLUGIN_API BuzzProcessor::process(ProcessData& data)
 	return kResultOk;
 }
 
-void BuzzProcessor::processParameterChanges(IParameterChanges* changes)
+void BuzzProcessor::writeResampledOutput(ProcessData& data, int machineSamples,
+                                         bool startBypass, const ParamCursor& bypassStart)
 {
-	// After setState, ignore host parameter pushes — the processor already
-	// has the correct saved values.  The host may push stale defaults from
-	// the controller (which can't load 32-bit DLLs to get param info).
-	if (stateJustRestored) return;
-
-	int32 numParamsChanged = changes->getParameterCount();
-
-	for (int32 i = 0; i < numParamsChanged; i++) {
-		IParamValueQueue* paramQueue = changes->getParameterData(i);
-		if (!paramQueue) continue;
-
-		ParamValue value;
-		int32 sampleOffset;
-		int32 numPoints = paramQueue->getPointCount();
-
-		// Use the last value in the queue
-		if (paramQueue->getPoint(numPoints - 1, sampleOffset, value) != kResultTrue)
-			continue;
-
-		ParamID id = paramQueue->getParameterId();
-
-		if (id == kBypassParamID) {
-			bBypass = (value > 0.5);
-			continue;
+	// Keep conversion history advancing while bypassed. Select dry audio at
+	// host offsets so bypass adds neither filtering nor a resampling delay.
+	auto& bus = data.outputs[0];
+	const int32 count = data.numSamples;
+	auto* bypassQueue = bypassStart.queue;
+	const bool mixDry = startBypass || bypassQueue;
+	// Many generators duplicate one mono signal. While both channels have
+	// identical history, convert it only once. At the first stereo block
+	// fork the state before consuming any input. Never merge different tails.
+	if (sharedOutputHistory && bus.numChannels >= 2 && bus.channelBuffers32[1]) {
+		if (!mixDry && std::memcmp(resampleBufOutL.data(), resampleBufOutR.data(),
+		                           machineSamples * sizeof(float)) == 0) {
+			float** out = bus.channelBuffers32;
+			resamplerOutL.process(resampleBufOutL.data(), machineSamples, out[0], count);
+			if (out[0] != out[1]) std::copy_n(out[0], count, out[1]);
+			return;
 		}
+		// Output converters use process() and have no buffered input to allocate.
+		resamplerOutR = resamplerOutL;
+		sharedOutputHistory = false;
+	}
+	if (mixDry && (int32)resampleBufInL.size() < count) resampleBufInL.resize(count);
+	for (int ch = 0; ch < std::min<int32>(2, bus.numChannels); ++ch) {
+		float* out = bus.channelBuffers32[ch];
+		if (!out) continue;
+		auto& converter = ch == 0 ? resamplerOutL : resamplerOutR;
+		const auto& input = ch == 0 ? resampleBufOutL : resampleBufOutR;
+		float* wet = mixDry ? resampleBufInL.data() : out;
+		converter.process(input.data(), machineSamples, wet, count);
+		if (!mixDry) continue;
 
-		if (!machineReady) continue;
+		const float* dry = nullptr;
+		if (data.numInputs > 0 && data.inputs[0].numChannels > 0 && data.inputs[0].channelBuffers32)
+			dry = data.inputs[0].channelBuffers32[std::min<int32>(ch, data.inputs[0].numChannels - 1)];
+		int32 from = 0;
+		bool bypass = startBypass;
+		auto copyUntil = [&](int32 end) {
+			const float* src = bypass ? dry : wet;
+			if (!src) std::fill(out + from, out + end, 0.f);
+			else if (src != out) std::copy(src + from, src + end, out + from);
+			from = end;
+		};
+		if (bypassQueue) {
+			for (int32 i = bypassStart.index, n = bypassQueue->getPointCount(); i < n; ++i) {
+				int32 offset;
+				ParamValue value;
+				if (bypassQueue->getPoint(i, offset, value) != kResultTrue) continue;
+				copyUntil(std::clamp(offset, from, count));
+				bypass = value > 0.5;
+			}
+		}
+		copyUntil(count);
+	}
+}
 
-		int numGlobal = (int)currentGlobalValues.size();
-
-		// Check if it's a global parameter
-		if (id >= kBuzzGlobalParamBase && id < kBuzzGlobalParamBase + numGlobal) {
-			int slotIdx = id - kBuzzGlobalParamBase;
+void BuzzProcessor::dispatchTick(int samplesPerTick)
+{
 #ifdef BUZZVST_64BIT
-			if (slotIdx < (int)bridgeParamInfos.size()) {
-				auto& pi = bridgeParamInfos[slotIdx];
+	// Build tick params for bridge
+	tickParams.clear();
+	for (int i = 0; i < (int)currentGlobalValues.size(); i++) {
+		if (i < (int)globalParamChanged.size() && globalParamChanged[i]) {
+			BridgeTickParam tp = {i, currentGlobalValues[i]};
+			tickParams.push_back(tp);
+			globalParamChanged[i] = false;
+		} else if (firstTick && (bridgeParamInfos[i].flags & MPF_STATE)) {
+			BridgeTickParam tp = {i, currentGlobalValues[i]};
+			tickParams.push_back(tp);
+		}
+	}
+	for (int t = 0; t < numTracks && t < (int)currentTrackValues.size(); t++) {
+		auto& tv = currentTrackValues[t];
+		auto& tp = trackParamChanged[t];
+		for (int i = 0; i < (int)tv.size(); i++) {
+			if (i < (int)tp.size() && tp[i]) {
+				BridgeTickParam btp = {1000 + t * (int)numTrackParams + i, tv[i]};
+				tickParams.push_back(btp);
+				tp[i] = false;
+			} else if (firstTick && (bridgeParamInfos[bridgeNumGlobalParams + i].flags & MPF_STATE)) {
+				BridgeTickParam btp = {1000 + t * (int)numTrackParams + i, tv[i]};
+				tickParams.push_back(btp);
+			}
+		}
+	}
+	BridgeTickParam sentinel = {-1, samplesPerTick};
+	tickParams.push_back(sentinel);
+	bridge.Tick(tickParams);
+#else
+	// Direct 32-bit tick
+	auto* machine = loader.GetMachine();
+	auto* layout = loader.GetParamLayout();
+	auto* info = loader.GetInfo();
+
+	if (machine && machine->GlobalVals && layout) {
+		layout->WriteAllNoValues(machine->GlobalVals);
+
+		auto& globalSlots = layout->GetGlobalSlots();
+		for (int i = 0; i < (int)globalSlots.size(); i++) {
+			if (i < (int)globalParamChanged.size() && globalParamChanged[i]) {
+				layout->WriteGlobalParam(machine->GlobalVals, i, currentGlobalValues[i]);
+				globalParamChanged[i] = false;
+			} else if (firstTick && (globalSlots[i].param->Flags & MPF_STATE)) {
+				layout->WriteGlobalParam(machine->GlobalVals, i, currentGlobalValues[i]);
+			}
+		}
+	}
+
+	if (machine && machine->TrackVals && layout && info && info->numTrackParameters > 0 && numTracks > 0) {
+		layout->WriteTrackAllNoValues(machine->TrackVals, numTracks);
+
+		auto& trackSlots = layout->GetTrackSlots();
+		for (int t = 0; t < numTracks && t < (int)currentTrackValues.size(); t++) {
+			auto& tv = currentTrackValues[t];
+			auto& tp = trackParamChanged[t];
+			for (int i = 0; i < (int)trackSlots.size() && i < (int)tv.size(); i++) {
+				if (tp[i]) {
+					layout->WriteTrackParam(machine->TrackVals, t, i, tv[i]);
+					tp[i] = false;
+				} else if (firstTick && (trackSlots[i].param->Flags & MPF_STATE)) {
+					layout->WriteTrackParam(machine->TrackVals, t, i, tv[i]);
+				}
+			}
+		}
+	}
+
+	loader.BeginTick(samplesPerTick);
+	if (machine) {
+		SEH_Call([&]() { machine->Tick(); });
+	}
+#endif
+}
+
+BuzzProcessor::ParamCursor BuzzProcessor::processParameterChanges(IParameterChanges* changes)
+{
+	automation.clear();
+	ParamCursor bypassStart{};
+	if (!changes) return bypassStart;
+	for (int32 i = 0, n = changes->getParameterCount(); i < n; ++i) {
+		auto* queue = changes->getParameterData(i);
+		if (!queue) continue;
+		for (int32 j = 0, count = queue->getPointCount(); j < count; ++j) {
+			ParamCursor cursor{queue, queue->getParameterId(), j};
+			if (queue->getPoint(j, cursor.offset, cursor.value) != kResultTrue) break;
+			// After a restore, reject stale defaults before rate conversion.
+			// A later host point can also map to machine sample zero.
+			if (stateJustRestored && cursor.offset <= 0) continue;
+			cursor.offset = computeMachineSamples(std::clamp<int32>(cursor.offset, 0, 65536));
+			if (cursor.id == kBypassParamID) bypassStart = cursor;
+			automation.push_back(cursor);
+			break;
+		}
+	}
+	return bypassStart;
+}
+
+int32 BuzzProcessor::applyParameterChanges(int32 offset)
+{
+	// Buzz parameters are consumed at Tick. Apply the last point due at
+	// this boundary, never a future point. Only bypass needs a Work split.
+	int32 nextBypass = INT32_MAX;
+	for (auto& cursor : automation) {
+		if (!cursor.queue) continue;
+		if (cursor.offset <= offset) {
+			ParamValue value;
+			do {
+				value = cursor.value;
+				if (++cursor.index >= cursor.queue->getPointCount() ||
+				    cursor.queue->getPoint(cursor.index, cursor.offset, cursor.value) != kResultTrue) {
+					cursor.queue = nullptr;
+					break;
+				}
+				cursor.offset = computeMachineSamples(std::clamp<int32>(cursor.offset, 0, 65536));
+			} while (cursor.offset <= offset);
+			setParameter(cursor.id, value);
+		}
+		if (cursor.queue && cursor.id == kBypassParamID)
+			nextBypass = std::min(nextBypass, cursor.offset);
+	}
+	return nextBypass;
+}
+
+void BuzzProcessor::setParameter(ParamID id, ParamValue value)
+{
+	if (id == kBypassParamID) {
+		bBypass = (value > 0.5);
+		return;
+	}
+
+	if (!machineReady) return;
+
+	int numGlobal = (int)currentGlobalValues.size();
+
+	// Check if it's a global parameter
+	if (id >= kBuzzGlobalParamBase && id < kBuzzGlobalParamBase + numGlobal) {
+		int slotIdx = id - kBuzzGlobalParamBase;
+#ifdef BUZZVST_64BIT
+		if (slotIdx < (int)bridgeParamInfos.size()) {
+			auto& pi = bridgeParamInfos[slotIdx];
+			int range = pi.maxValue - pi.minValue;
+			int buzzVal = (range > 0) ? pi.minValue + (int)(value * range + 0.5) : pi.minValue;
+			if (buzzVal < pi.minValue) buzzVal = pi.minValue;
+			if (buzzVal > pi.maxValue) buzzVal = pi.maxValue;
+			currentGlobalValues[slotIdx] = buzzVal;
+			globalParamChanged[slotIdx] = true;
+		}
+#else
+		auto* layout = loader.GetParamLayout();
+		auto& globalSlots = layout->GetGlobalSlots();
+		if (slotIdx < (int)globalSlots.size()) {
+			int buzzVal = ParameterMapping::NormalizedToBuzz(value, globalSlots[slotIdx].param);
+			currentGlobalValues[slotIdx] = buzzVal;
+			globalParamChanged[slotIdx] = true;
+		}
+#endif
+	}
+	// Check if it's a track parameter (decode track index from ID)
+	else if (id >= kBuzzTrackParamBase) {
+		int trackOffset = id - kBuzzTrackParamBase;
+		int trackIdx = trackOffset / kTrackParamStride;
+		int slotIdx = trackOffset % kTrackParamStride;
+		if (trackIdx >= 0 && trackIdx < numTracks &&
+		    slotIdx >= 0 && slotIdx < numTrackParams) {
+#ifdef BUZZVST_64BIT
+			int piIdx = numGlobal + slotIdx;
+			if (piIdx < (int)bridgeParamInfos.size()) {
+				auto& pi = bridgeParamInfos[piIdx];
 				int range = pi.maxValue - pi.minValue;
 				int buzzVal = (range > 0) ? pi.minValue + (int)(value * range + 0.5) : pi.minValue;
 				if (buzzVal < pi.minValue) buzzVal = pi.minValue;
 				if (buzzVal > pi.maxValue) buzzVal = pi.maxValue;
-				currentGlobalValues[slotIdx] = buzzVal;
-				globalParamChanged[slotIdx] = true;
+				currentTrackValues[trackIdx][slotIdx] = buzzVal;
+				trackParamChanged[trackIdx][slotIdx] = true;
 			}
 #else
 			auto* layout = loader.GetParamLayout();
-			auto& globalSlots = layout->GetGlobalSlots();
-			if (slotIdx < (int)globalSlots.size()) {
-				int buzzVal = ParameterMapping::NormalizedToBuzz(value, globalSlots[slotIdx].param);
-				currentGlobalValues[slotIdx] = buzzVal;
-				globalParamChanged[slotIdx] = true;
+			auto& trackSlots = layout->GetTrackSlots();
+			if (slotIdx < (int)trackSlots.size()) {
+				int buzzVal = ParameterMapping::NormalizedToBuzz(value, trackSlots[slotIdx].param);
+				currentTrackValues[trackIdx][slotIdx] = buzzVal;
+				trackParamChanged[trackIdx][slotIdx] = true;
 			}
 #endif
-		}
-		// Check if it's a track parameter (decode track index from ID)
-		else if (id >= kBuzzTrackParamBase) {
-			int trackOffset = id - kBuzzTrackParamBase;
-			int trackIdx = trackOffset / kTrackParamStride;
-			int slotIdx = trackOffset % kTrackParamStride;
-			if (trackIdx >= 0 && trackIdx < numTracks &&
-			    slotIdx >= 0 && slotIdx < numTrackParams) {
-#ifdef BUZZVST_64BIT
-				int piIdx = numGlobal + slotIdx;
-				if (piIdx < (int)bridgeParamInfos.size()) {
-					auto& pi = bridgeParamInfos[piIdx];
-					int range = pi.maxValue - pi.minValue;
-					int buzzVal = (range > 0) ? pi.minValue + (int)(value * range + 0.5) : pi.minValue;
-					if (buzzVal < pi.minValue) buzzVal = pi.minValue;
-					if (buzzVal > pi.maxValue) buzzVal = pi.maxValue;
-					currentTrackValues[trackIdx][slotIdx] = buzzVal;
-					trackParamChanged[trackIdx][slotIdx] = true;
-				}
-#else
-				auto* layout = loader.GetParamLayout();
-				auto& trackSlots = layout->GetTrackSlots();
-				if (slotIdx < (int)trackSlots.size()) {
-					int buzzVal = ParameterMapping::NormalizedToBuzz(value, trackSlots[slotIdx].param);
-					currentTrackValues[trackIdx][slotIdx] = buzzVal;
-					trackParamChanged[trackIdx][slotIdx] = true;
-				}
-#endif
-			}
 		}
 	}
 }
@@ -657,15 +690,6 @@ void BuzzProcessor::writeNoteToParams(int buzzNote, int velocity)
 		}
 	}
 
-	{
-		static int noteLogCount = 0;
-		if (noteLogCount++ < 5) {
-			char dbg[256];
-			snprintf(dbg, sizeof(dbg), "[BuzzBridge] writeNoteToParams: buzzNote=%d vel=%d gSlot=%d gTrig=%d tSlot=%d tTrig=%d\n",
-				buzzNote, velocity, bridgeGlobalNoteSlot, bridgeGlobalTrigSlot, bridgeTrackNoteSlot, bridgeTrackTrigSlot);
-			OutputDebugStringA(dbg);
-		}
-	}
 #else
 	auto* layout = loader.GetParamLayout();
 
@@ -756,22 +780,61 @@ void BuzzProcessor::writeNoteToParams(int buzzNote, int velocity)
 #endif
 }
 
+void BuzzProcessor::rememberReleases(IEventList* events)
+{
+	if (!events) return;
+	for (int32 i = 0, n = events->getEventCount(); i < n; ++i) {
+		Event event{};
+		if (events->getEvent(i, event) != kResultOk || event.type != Event::kNoteOffEvent) continue;
+		const auto& off = event.noteOff;
+		if (off.channel >= 0 && off.channel < 16 && off.pitch >= 0 && off.pitch < 128)
+			missedReleases.set(off.channel * 128 + off.pitch);
+	}
+}
+
+void BuzzProcessor::replayReleases()
+{
+	if (missedReleases.none()) return;
+	// The old machine may have been replaced during the edit.
+	if (!firstTick) {
+		for (int key = 0; key < (int)missedReleases.size(); ++key) {
+			if (!missedReleases[key]) continue;
+			Event event{};
+			event.type = Event::kNoteOffEvent;
+			event.noteOff.channel = (int16)(key / 128);
+			event.noteOff.pitch = (int16)(key % 128);
+			eventTick |= applyMidiEvent(event);
+		}
+	}
+	missedReleases.reset();
+}
+
 void BuzzProcessor::collectMidiEvents(IEventList* events)
 {
 	blockEvents.clear();
 	if (!machineReady || !events) return;
 
-	int32 numEvents = events->getEventCount();
-	for (int32 i = 0; i < numEvents; i++) {
-		Event event {};
+	const int32 numEvents = events->getEventCount();
+	bool sorted = true;
+	for (int32 i = 0; i < numEvents; ++i) {
+		Event event{};
 		if (events->getEvent(i, event) != kResultOk) continue;
-		blockEvents.push_back(event);
+		if (event.type != Event::kNoteOnEvent && event.type != Event::kNoteOffEvent &&
+		    event.type != Event::kPolyPressureEvent && event.type != Event::kLegacyMIDICCOutEvent)
+			continue;
+		if (!blockEvents.empty() && event.sampleOffset < blockEvents.back().event.sampleOffset)
+			sorted = false;
+		blockEvents.push_back({event, i});
 	}
-
-	// The chunk loop consumes these in offset order; hosts usually deliver
-	// them sorted, but the spec doesn't guarantee it.
-	std::stable_sort(blockEvents.begin(), blockEvents.end(),
-		[](const Event& a, const Event& b) { return a.sampleOffset < b.sampleOffset; });
+	// Keep host order for ties without stable_sort's temporary allocation.
+	if (!sorted) {
+		std::sort(blockEvents.begin(), blockEvents.end(), [](const ScheduledEvent& a, const ScheduledEvent& b) {
+			if (a.event.sampleOffset == b.event.sampleOffset) return a.order < b.order;
+			return a.event.sampleOffset < b.event.sampleOffset;
+		});
+	}
+	for (auto& item : blockEvents)
+		item.event.sampleOffset = computeMachineSamples(std::clamp<int32>(item.event.sampleOffset, 0, 65536));
 }
 
 bool BuzzProcessor::applyMidiEvent(const Event& event)
@@ -783,7 +846,8 @@ bool BuzzProcessor::applyMidiEvent(const Event& event)
 			if (velocity < 0) velocity = 0;
 			if (velocity > 127) velocity = 127;
 
-			pendingNoteOff = false; // cancel any deferred note-off
+			noteOnPending = true;
+			pendingNoteOff = false;
 			writeNoteToParams(MidiNoteToBuzz(midiNote), velocity);
 
 #ifdef BUZZVST_64BIT
@@ -797,48 +861,12 @@ bool BuzzProcessor::applyMidiEvent(const Event& event)
 		}
 
 		case Event::kNoteOffEvent: {
-			// If there's a pending note-on that hasn't been ticked yet, defer the
-			// note-off so the machine sees the note-on first on the next tick.
-			bool noteStillPending = false;
-#ifdef BUZZVST_64BIT
-			if (bridgeTrackNoteSlot >= 0 && !currentTrackValues.empty()) {
-				auto& tp = trackParamChanged[0];
-				if (bridgeTrackNoteSlot < (int)tp.size() && tp[bridgeTrackNoteSlot]) {
-					int val = currentTrackValues[0][bridgeTrackNoteSlot];
-					if (val != NOTE_OFF && val != NOTE_NO)
-						noteStillPending = true;
-				}
-			}
-			else if (bridgeTrackTrigSlot >= 0 && !currentTrackValues.empty()) {
-				auto& tp = trackParamChanged[0];
-				if (bridgeTrackTrigSlot < (int)tp.size() && tp[bridgeTrackTrigSlot]) {
-					if (currentTrackValues[0][bridgeTrackTrigSlot] == 1)
-						noteStillPending = true;
-				}
-			}
-#else
-			{
-				auto* layout = loader.GetParamLayout();
-				auto& tSlots = layout->GetTrackSlots();
-				for (int j = 0; j < (int)tSlots.size(); j++) {
-					if (tSlots[j].param->Type == pt_note && !currentTrackValues.empty()) {
-						auto& tp = trackParamChanged[0];
-						if (j < (int)tp.size() && tp[j]) {
-							int val = currentTrackValues[0][j];
-							if (val != NOTE_OFF && val != NOTE_NO)
-								noteStillPending = true;
-						}
-						break;
-					}
-				}
-			}
-#endif
-			if (noteStillPending) {
-				// Deferred; applied right after the pending note-on's tick.
+			// Only the single Buzz track slot needs deferral. Always deliver
+			// every MIDI release, even if two events share a machine sample.
+			if (noteOnPending)
 				pendingNoteOff = true;
-				return false;
-			}
-			writeNoteToParams(NOTE_OFF);
+			else
+				writeNoteToParams(NOTE_OFF);
 #ifdef BUZZVST_64BIT
 			bridge.SendMidiNote(event.noteOff.channel, event.noteOff.pitch, 0);
 #else
@@ -886,34 +914,35 @@ bool BuzzProcessor::applyMidiEvent(const Event& event)
 	}
 }
 
+void BuzzProcessor::resetTiming()
+{
+	firstTick = true;
+	samplesUntilNextTick = 0;
+	tempo = 0; // invalidate cached master information after reload
+	eventTick = noteOnPending = pendingNoteOff = false;
+}
+
 void BuzzProcessor::updateMasterInfo(ProcessContext* ctx)
 {
-	if (!ctx || !machineReady) return;
+	double bpm = tempo > 0 ? tempo : 125.0;
+	if (ctx && (ctx->state & ProcessContext::kTempoValid) && std::isfinite(ctx->tempo))
+		bpm = ctx->tempo < 16.0 ? 125.0 : std::min(ctx->tempo, 500.0);
+	if (bpm == tempo) return;
 
-	double bpm = 125.0;
-	if (ctx->state & ProcessContext::kTempoValid) {
-		bpm = ctx->tempo;
-	}
-
-	int tpb = 4;
-	int ibpm = (int)bpm;
-	// Generators get 44100; effects get the real host rate
-	double machineRate = shouldResample() ? kBuzzMachineRate : processSetup.sampleRate;
-	int isr = (int)machineRate;
-
-	// Only send when values actually change (avoid IPC overhead on every block)
-	if (ibpm == lastSentBpm && isr == lastSentSampleRate && tpb == lastSentTpb)
-		return;
-
-	lastSentBpm = ibpm;
-	lastSentSampleRate = isr;
-	lastSentTpb = tpb;
-
+	const double rate = shouldResample() ? kBuzzMachineRate : processSetup.sampleRate;
+	const double period = (60.0 * rate) / (bpm * 4);
+	// Preserve the remaining fraction of the beat through tempo changes.
+	samplesUntilNextTick *= period / tickPeriod;
+	tickPeriod = period;
 #ifdef BUZZVST_64BIT
-	bridge.SetMasterInfo(ibpm, isr, tpb);
+	// Buzz's BPM field is integral. The tick payload carries the precise
+	// scheduled duration, including changes within the same integer BPM.
+	if ((int)bpm != (int)tempo)
+		bridge.SetMasterInfo((int)bpm, (int)rate, 4);
 #else
-	loader.UpdateMasterInfo(bpm, machineRate, tpb);
+	loader.UpdateMasterInfo(bpm, rate, 4);
 #endif
+	tempo = bpm;
 }
 
 #ifdef BUZZVST_64BIT
@@ -1143,8 +1172,8 @@ bool BuzzProcessor::loadBuzzMachine(const std::string& path, std::string* error)
 		if (!hasAny) slot.clear();
 	}
 
-	firstTick = true;
-	samplesUntilNextTick = 0;
+	tickParams.reserve(numGlobal + std::max(numTracks, (int)kMaxTracks) * numTrackParams + 1);
+	resetTiming();
 	machineReady = true;
 	return true;
 }
@@ -1232,8 +1261,7 @@ bool BuzzProcessor::loadBuzzMachine(const std::string& path, std::string* error)
 		}
 	}
 
-	firstTick = true;
-	samplesUntilNextTick = 0;
+	resetTiming();
 	machineReady = true;
 
 	return true;
@@ -1244,13 +1272,6 @@ bool BuzzProcessor::loadBuzzMachine(const std::string& path, std::string* error)
 tresult PLUGIN_API BuzzProcessor::setState(IBStream* state)
 {
 	if (!state) return kResultFalse;
-
-#ifdef BUZZVST_64BIT
-	// setState calls loadBuzzMachine which talks to the bridge over the
-	// pipe. Hold the bridge mutex to block audio-thread bridge access
-	// during the reload.
-	std::lock_guard<std::recursive_mutex> bridgeLock(bridgeMutex);
-#endif
 
 	IBStreamer streamer(state, kLittleEndian);
 
@@ -1273,7 +1294,6 @@ tresult PLUGIN_API BuzzProcessor::setState(IBStream* state)
 	// Read bypass state (0 or 1, but accept any value)
 	Steinberg::int32 bypass = 0;
 	if (!streamer.readInt32(bypass)) return kResultFalse;
-	bBypass = (bypass != 0);
 
 	// Read saved global parameter values
 	std::vector<Steinberg::int32> savedGlobalValues;
@@ -1312,6 +1332,9 @@ tresult PLUGIN_API BuzzProcessor::setState(IBStream* state)
 		}
 	}
 
+	std::lock_guard<std::recursive_mutex> lock(machineMutex);
+	bBypass = (bypass != 0);
+
 	// Step 2: Load the machine (this sets param arrays to defaults)
 	dllPath = savedDllPath;
 	if (!dllPath.empty() && !machineReady) {
@@ -1321,17 +1344,10 @@ tresult PLUGIN_API BuzzProcessor::setState(IBStream* state)
 		}
 	}
 
-	// Restore saved track count
-	if (savedNumTracks > 0 && savedNumTracks <= machineMaxTracks) {
-		numTracks = savedNumTracks;
-		currentTrackValues.resize(numTracks);
-		trackParamChanged.resize(numTracks);
-#ifndef BUZZVST_64BIT
-		if (auto* machine = loader.GetMachine()) {
-			SEH_Call([&]() { machine->SetNumTracks(numTracks); });
-		}
-#endif
-	}
+	// Allocate all restored track slots before the next automation or tick.
+	if (machineReady && savedNumTracks > 0 && savedNumTracks >= machineMinTracks &&
+	    savedNumTracks <= machineMaxTracks && savedNumTracks != numTracks)
+		setTrackCount(savedNumTracks);
 
 	// Step 3: Overwrite defaults with saved values
 	for (Steinberg::int32 i = 0; i < (Steinberg::int32)savedGlobalValues.size() &&
@@ -1349,8 +1365,8 @@ tresult PLUGIN_API BuzzProcessor::setState(IBStream* state)
 		}
 	}
 
-	firstTick = true; // Ensure saved values get sent on next tick
-	stateJustRestored = true; // Ignore host param pushes until first tick
+	resetTiming(); // Ensure saved values get sent on next tick
+	stateJustRestored = true; // Protect saved values from stale defaults at offset zero.
 
 	// Restore wave table
 	Steinberg::int32 numWaves = 0;
@@ -1406,60 +1422,41 @@ tresult PLUGIN_API BuzzProcessor::getState(IBStream* state)
 {
 	if (!state) return kResultFalse;
 
+	// Take a consistent snapshot, then release the render lock before host I/O.
+	std::unique_lock<std::recursive_mutex> lock(machineMutex);
+	const auto path = dllPath;
+	const bool bypass = bBypass;
+	const auto globals = currentGlobalValues;
+	const auto tracks = currentTrackValues;
+	const int nTracks = numTracks;
+	const int nTrackParams = numTrackParams;
+#ifdef BUZZVST_64BIT
+	const auto wavePaths = loadedWavePaths;
+#else
+	const auto wavePaths = loader.GetWaveTable()->GetLoadedPaths();
+#endif
+	lock.unlock();
+
 	IBStreamer streamer(state, kLittleEndian);
+	streamer.writeInt32((int32)path.size());
+	if (!path.empty()) streamer.writeRaw((void*)path.data(), (int32)path.size());
+	streamer.writeInt32(bypass ? 1 : 0);
+	streamer.writeInt32((int32)globals.size());
+	for (int value : globals) streamer.writeInt32(value);
 
-	// Write DLL path
-	Steinberg::int32 pathLen = (Steinberg::int32)dllPath.size();
-	streamer.writeInt32(pathLen);
-	if (pathLen > 0) {
-		streamer.writeRaw((void*)dllPath.c_str(), pathLen);
-	}
-
-	// Write bypass state
-	streamer.writeInt32(bBypass ? 1 : 0);
-
-	// Write parameter values
-	Steinberg::int32 numGlobal = (Steinberg::int32)currentGlobalValues.size();
-	streamer.writeInt32(numGlobal);
-	for (Steinberg::int32 i = 0; i < numGlobal; i++) {
-		streamer.writeInt32(currentGlobalValues[i]);
-	}
-
-	// Write track params: numTracks, numParamsPerTrack, then values for each track
-	Steinberg::int32 nTracks = numTracks;
-	Steinberg::int32 nTrackParams = numTrackParams;
 	streamer.writeInt32(nTracks);
 	streamer.writeInt32(nTrackParams);
-	for (Steinberg::int32 t = 0; t < nTracks && t < (Steinberg::int32)currentTrackValues.size(); t++) {
-		for (Steinberg::int32 i = 0; i < nTrackParams && i < (Steinberg::int32)currentTrackValues[t].size(); i++) {
-			streamer.writeInt32(currentTrackValues[t][i]);
-		}
+	for (int t = 0; t < nTracks && t < (int)tracks.size(); ++t) {
+		for (int i = 0; i < nTrackParams && i < (int)tracks[t].size(); ++i)
+			streamer.writeInt32(tracks[t][i]);
 	}
 
-	// Write wave table paths
-#ifdef BUZZVST_64BIT
-	Steinberg::int32 numWaves = (Steinberg::int32)loadedWavePaths.size();
-	streamer.writeInt32(numWaves);
-	for (auto& wp : loadedWavePaths) {
+	streamer.writeInt32((int32)wavePaths.size());
+	for (const auto& wp : wavePaths) {
 		streamer.writeInt32(wp.slotIndex);
-		Steinberg::int32 pLen = (Steinberg::int32)wp.filePath.size();
-		streamer.writeInt32(pLen);
-		if (pLen > 0)
-			streamer.writeRaw((void*)wp.filePath.c_str(), pLen);
+		streamer.writeInt32((int32)wp.filePath.size());
+		if (!wp.filePath.empty()) streamer.writeRaw((void*)wp.filePath.data(), (int32)wp.filePath.size());
 	}
-#else
-	auto wavePaths = loader.GetWaveTable()->GetLoadedPaths();
-	Steinberg::int32 numWaves = (Steinberg::int32)wavePaths.size();
-	streamer.writeInt32(numWaves);
-	for (auto& wp : wavePaths) {
-		streamer.writeInt32(wp.slotIndex);
-		Steinberg::int32 pLen = (Steinberg::int32)wp.filePath.size();
-		streamer.writeInt32(pLen);
-		if (pLen > 0)
-			streamer.writeRaw((void*)wp.filePath.c_str(), pLen);
-	}
-#endif
-
 	return kResultOk;
 }
 
@@ -1694,25 +1691,55 @@ void BuzzProcessor::sendWaveSlotsToController()
 #endif
 }
 
+void BuzzProcessor::setTrackCount(int count)
+{
+	numTracks = count;
+
+	// Resize track param arrays
+	currentTrackValues.resize(numTracks);
+	trackParamChanged.resize(numTracks);
+	for (int t = 0; t < numTracks; t++) {
+		if ((int)currentTrackValues[t].size() != numTrackParams) {
+			currentTrackValues[t].resize(numTrackParams);
+			trackParamChanged[t].resize(numTrackParams, true);
+#ifdef BUZZVST_64BIT
+			for (int i = 0; i < numTrackParams && (int)currentGlobalValues.size() + i < (int)bridgeParamInfos.size(); i++) {
+				auto& pi = bridgeParamInfos[(int)currentGlobalValues.size() + i];
+				if (pi.flags & MPF_STATE) {
+					currentTrackValues[t][i] = pi.defValue;
+				} else {
+					currentTrackValues[t][i] = pi.noValue;
+				}
+			}
+#else
+			auto* layout = loader.GetParamLayout();
+			auto& tSlots = layout->GetTrackSlots();
+			for (int i = 0; i < (int)tSlots.size(); i++) {
+				if (tSlots[i].param->Flags & MPF_STATE) {
+					currentTrackValues[t][i] = tSlots[i].param->DefValue;
+				} else {
+					currentTrackValues[t][i] = tSlots[i].param->NoValue;
+				}
+			}
+#endif
+		}
+	}
+
+	// Tell the machine about the new track count
+#ifdef BUZZVST_64BIT
+	bridge.SetNumTracks(numTracks);
+#else
+	if (auto* machine = loader.GetMachine()) {
+		SEH_Call([&]() { machine->SetNumTracks(numTracks); });
+	}
+#endif
+}
+
 tresult PLUGIN_API BuzzProcessor::notify(IMessage* message)
 {
 	if (!message) return kInvalidArgument;
 
-#ifdef BUZZVST_64BIT
-	// Hold the bridge mutex for the entire notify dispatch. Several message
-	// handlers (BuzzDllPath, BuzzLoadWaves, BuzzSetNumTracks, etc.) call
-	// bridge functions. Without
-	// this lock they'd race the audio thread's process() which is also
-	// calling bridge.Work/Tick on the same pipe.
-	std::lock_guard<std::recursive_mutex> bridgeLock(bridgeMutex);
-#endif
-
-	{
-		char dbg[256];
-		snprintf(dbg, sizeof(dbg), "[BuzzBridge] Processor::notify received: %s\n",
-			message->getMessageID());
-		OutputDebugStringA(dbg);
-	}
+	std::lock_guard<std::recursive_mutex> lock(machineMutex);
 
 	// Handle track count change
 	if (strcmp(message->getMessageID(), "BuzzSetNumTracks") == 0) {
@@ -1720,46 +1747,7 @@ tresult PLUGIN_API BuzzProcessor::notify(IMessage* message)
 		if (message->getAttributes()->getInt("Count", newCount) == kResultOk) {
 			int n = (int)newCount;
 			if (n >= machineMinTracks && n <= machineMaxTracks && n <= kMaxTracks && n != numTracks) {
-				numTracks = n;
-
-				// Resize track param arrays
-				currentTrackValues.resize(numTracks);
-				trackParamChanged.resize(numTracks);
-				for (int t = 0; t < numTracks; t++) {
-					if ((int)currentTrackValues[t].size() != numTrackParams) {
-						currentTrackValues[t].resize(numTrackParams);
-						trackParamChanged[t].resize(numTrackParams, true);
-#ifdef BUZZVST_64BIT
-						for (int i = 0; i < numTrackParams && i < (int)bridgeParamInfos.size(); i++) {
-							auto& pi = bridgeParamInfos[(int)currentGlobalValues.size() + i];
-							if (pi.flags & MPF_STATE) {
-								currentTrackValues[t][i] = pi.defValue;
-							} else {
-								currentTrackValues[t][i] = pi.noValue;
-							}
-						}
-#else
-						auto* layout = loader.GetParamLayout();
-						auto& tSlots = layout->GetTrackSlots();
-						for (int i = 0; i < (int)tSlots.size(); i++) {
-							if (tSlots[i].param->Flags & MPF_STATE) {
-								currentTrackValues[t][i] = tSlots[i].param->DefValue;
-							} else {
-								currentTrackValues[t][i] = tSlots[i].param->NoValue;
-							}
-						}
-#endif
-					}
-				}
-
-				// Tell the machine about the new track count
-#ifdef BUZZVST_64BIT
-				bridge.SetNumTracks(numTracks);
-#else
-				if (auto* machine = loader.GetMachine()) {
-					SEH_Call([&]() { machine->SetNumTracks(numTracks); });
-				}
-#endif
+				setTrackCount(n);
 			}
 		}
 		return kResultOk;
@@ -1786,7 +1774,7 @@ tresult PLUGIN_API BuzzProcessor::notify(IMessage* message)
 				OutputDebugStringA(dbg);
 			}
 			if (newPath != dllPath || !machineReady) {
-				// notify() holds bridgeMutex, so loading here is safe even while
+				// notify() holds machineMutex, so loading here is safe even while
 				// process() is running. It also works when the host suspends audio.
 				dllPath = newPath;
 #ifndef BUZZVST_64BIT

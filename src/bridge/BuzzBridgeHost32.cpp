@@ -32,8 +32,7 @@ static bool g_running = true;
 static int g_numTracks = 1;
 static bool g_firstTick = true;
 static int g_workCrashCount = 0;
-static HANDLE g_hWorkReady = nullptr;  // Event: client signals "work ready"
-static HANDLE g_hWorkDone = nullptr;   // Event: host signals "work done"
+static std::vector<BridgeTickParam> g_tickParams;
 
 // Read a null-terminated string from the pipe
 static bool ReadString(BridgePipe& pipe, uint32_t size, std::string& out) {
@@ -106,6 +105,8 @@ static void HandleInitMachine() {
 		auto* machine = g_loader.GetMachine();
 		g_numTracks = (info && info->minTracks > 0) ? info->minTracks : 1;
 		g_firstTick = true;
+		if (info) g_tickParams.reserve(1 + info->numGlobalParameters +
+			(size_t)g_numTracks * info->numTrackParameters);
 		g_workCrashCount = 0;
 		{
 			char dbg[256];
@@ -178,16 +179,16 @@ static void HandleSetMasterInfo() {
 }
 
 static void HandleTick(uint32_t payloadSize) {
-	// Read param changes
-	uint32_t numParams = payloadSize / sizeof(BridgeTickParam);
-	std::vector<BridgeTickParam> params(numParams);
-	if (numParams > 0) {
-		if (!g_pipe.ReadAll(params.data(), payloadSize)) {
-			g_pipe.SendResponse(kRespError);
-			return;
-		}
+	if (payloadSize % sizeof(BridgeTickParam) != 0) {
+		g_pipe.SendResponse(kRespError);
+		g_running = false; // Cannot safely resume at a partial record.
+		return;
 	}
-
+	g_tickParams.resize(payloadSize / sizeof(BridgeTickParam));
+	if (payloadSize && !g_pipe.ReadAll(g_tickParams.data(), payloadSize)) {
+		g_running = false;
+		return;
+	}
 	auto* machine = g_loader.GetMachine();
 	auto* layout = g_loader.GetParamLayout();
 	if (!machine || !layout || g_loader.IsFaulted()) {
@@ -195,146 +196,30 @@ static void HandleTick(uint32_t payloadSize) {
 		return;
 	}
 
-	auto& gSlots = layout->GetGlobalSlots();
-	auto& tSlots = layout->GetTrackSlots();
-	int numTrackParams = (int)tSlots.size();
-	int numTracks = g_numTracks;
-
-	// On the first tick after init, let the machine use its constructor defaults
-	// UNLESS the processor sent explicit param values (state restore).
-	// Writing params overwrites the machine's internal state, which kills audio
-	// on many machines when loading fresh. But after a DAW reload, we need to
-	// restore saved values.
-	{
-		bool hasExplicitParams = false;
-		for (auto& p : params) {
-			if (p.paramId < 0) break; // sentinel
-			hasExplicitParams = true;
+	const int numTrackParams = (int)layout->GetTrackSlots().size();
+	const bool explicitParams = !g_tickParams.empty() && g_tickParams.front().paramId >= 0;
+	// Keep constructor defaults for a first tick without explicit parameters.
+	if (!g_firstTick || explicitParams) {
+		layout->WriteAllNoValues(machine->GlobalVals);
+		if (numTrackParams > 0)
+			layout->WriteTrackAllNoValues(machine->TrackVals, g_numTracks);
+	}
+	int samplesPerTick = 0;
+	for (auto& p : g_tickParams) {
+		if (p.paramId < 0) {
+			samplesPerTick = p.value;
 			break;
 		}
-		if (g_firstTick && !hasExplicitParams) {
-			OutputDebugStringA("[BuzzBridgeHost32] First tick: skipping param writes (no explicit params)\n");
-			goto do_tick;
-		}
-		if (g_firstTick && hasExplicitParams) {
-			OutputDebugStringA("[BuzzBridgeHost32] First tick: applying explicit params (state restore)\n");
-		}
-	}
-
-	// Reset all params to NoValue before applying changes (standard Buzz convention).
-	if (machine->GlobalVals)
-		layout->WriteAllNoValues(machine->GlobalVals);
-	if (machine->TrackVals && numTrackParams > 0)
-		layout->WriteTrackAllNoValues(machine->TrackVals, numTracks);
-
-	// Apply changed params.
-	{
-		static int tickLog = 0;
-		for (auto& p : params) {
-			if (p.paramId < 0) break; // sentinel
-			if (tickLog < 10) {
-				char dbg[128];
-				snprintf(dbg, sizeof(dbg), "[BuzzBridgeHost32] Tick param: id=%d value=%d\n",
-					p.paramId, p.value);
-				OutputDebugStringA(dbg);
-			}
-			// Always log note-on events (track param 0 with value != 0 and != 255)
-			if (p.paramId == 1000 && p.value != 0 && p.value != 255) {
-				char dbg[128];
-				snprintf(dbg, sizeof(dbg), "[BuzzBridgeHost32] NOTE ON tick: paramId=%d buzzNote=%d\n",
-					p.paramId, p.value);
-				OutputDebugStringA(dbg);
-
-				// Dump TrackVals bytes with note
-				if (machine->TrackVals) {
-					int structSize = layout->GetTrackStructSize();
-					unsigned char* tv = (unsigned char*)machine->TrackVals;
-					char hex[256] = {};
-					int pos = 0;
-					for (int b = 0; b < structSize && pos < 200; b++) {
-						pos += snprintf(hex + pos, 256 - pos, "%02X ", tv[b]);
-					}
-					char dbg2[512];
-					snprintf(dbg2, sizeof(dbg2),
-						"[BuzzBridgeHost32] TrackVals after note write: %s\n", hex);
-					OutputDebugStringA(dbg2);
-				}
-			}
-			if (p.paramId < 1000) {
-				// Global param
-				if (p.paramId >= 0 && p.paramId < (int)gSlots.size() && machine->GlobalVals)
-					layout->WriteGlobalParam(machine->GlobalVals, p.paramId, p.value);
-			} else {
-				// Track param: encoded as 1000 + track * numTrackParams + paramIndex
-				int encoded = p.paramId - 1000;
-				int track = (numTrackParams > 0) ? encoded / numTrackParams : 0;
-				int paramIdx = (numTrackParams > 0) ? encoded % numTrackParams : 0;
-				if (track >= 0 && track < numTracks &&
-				    paramIdx >= 0 && paramIdx < numTrackParams && machine->TrackVals) {
-					layout->WriteTrackParam(machine->TrackVals, track, paramIdx, p.value);
-					if (tickLog < 10) {
-						char dbg[128];
-						snprintf(dbg, sizeof(dbg), "[BuzzBridgeHost32] -> track=%d param=%d value=%d\n",
-							track, paramIdx, p.value);
-						OutputDebugStringA(dbg);
-					}
-				}
-			}
-		}
-		tickLog++;
-	}
-
-	// Log master info and memory layout state
-	{
-		static int miLog = 0;
-		if (miLog++ < 3) {
-			auto* mi = g_loader.GetMasterInfo();
-			char dbg[512];
-			snprintf(dbg, sizeof(dbg),
-				"[BuzzBridgeHost32] Tick: MasterInfo BPM=%d SPS=%d SPT=%d TPB=%d PosInTick=%d "
-				"GlobalVals=%p TrackVals=%p gSlots=%d tSlots=%d trackStructSize=%d\n",
-				mi ? mi->BeatsPerMin : -1, mi ? mi->SamplesPerSec : -1,
-				mi ? mi->SamplesPerTick : -1, mi ? mi->TicksPerBeat : -1,
-				mi ? mi->PosInTick : -1,
-				machine->GlobalVals, machine->TrackVals,
-				(int)gSlots.size(), (int)tSlots.size(),
-				layout->GetTrackStructSize());
-			OutputDebugStringA(dbg);
+		if (p.paramId < 1000) {
+			layout->WriteGlobalParam(machine->GlobalVals, p.paramId, p.value);
+		} else if (numTrackParams > 0) {
+			int encoded = p.paramId - 1000;
+			int track = encoded / numTrackParams;
+			if (track < g_numTracks)
+				layout->WriteTrackParam(machine->TrackVals, track, encoded % numTrackParams, p.value);
 		}
 	}
-
-do_tick:
-	// Reset PosInTick for the new tick
-	auto* mi = g_loader.GetMasterInfo();
-	if (mi) mi->PosInTick = 0;
-
-	// Dump TrackVals bytes right before Tick (after all params applied)
-	{
-		static int dumpLog = 0;
-		// Only dump when a note-on is present (to avoid spam)
-		if (dumpLog < 5 && machine->TrackVals && numTrackParams > 0) {
-			// Check if there's a note param in this tick
-			bool hasNote = false;
-			for (auto& p : params) {
-				if (p.paramId < 0) break;
-				if (p.paramId == 1000 && p.value != 0 && p.value != 255) { hasNote = true; break; }
-			}
-			if (hasNote) {
-				int structSize = layout->GetTrackStructSize();
-				unsigned char* tv = (unsigned char*)machine->TrackVals;
-				char hex[256] = {};
-				int pos = 0;
-				for (int b = 0; b < structSize && pos < 200; b++) {
-					pos += snprintf(hex + pos, 256 - pos, "%02X ", tv[b]);
-				}
-				char dbg[512];
-				snprintf(dbg, sizeof(dbg),
-					"[BuzzBridgeHost32] TrackVals FINAL before Tick (size=%d): %s\n", structSize, hex);
-				OutputDebugStringA(dbg);
-				dumpLog++;
-			}
-		}
-	}
+	g_loader.BeginTick(samplesPerTick);
 
 	// Call Tick
 	bool ok = SEH_Call([&]() { machine->Tick(); });
@@ -343,21 +228,18 @@ do_tick:
 	g_pipe.SendResponse(ok ? kRespOk : kRespError);
 }
 
-// Process Work using params already in shared memory (fast path)
-static void DoWork(int numSamples, int workMode) {
+static bool DoWork(int numSamples, int workMode) {
+	auto* audio = g_sharedMem.GetAudio();
+	if (!audio) return false;
+	// An early exit must never expose the last successful block.
+	audio->hasOutput = 0;
 	auto* machine = g_loader.GetMachine();
 	auto* info = g_loader.GetInfo();
-	if (!machine || !info || g_loader.IsFaulted()) return;
-	if (g_workCrashCount > 3) return; // stop calling after repeated crashes
-
-	auto* audio = g_sharedMem.GetAudio();
-	if (!audio) return;
-
-	if (numSamples <= 0 || numSamples > kBridgeMaxSamples) return;
+	if (!machine || !info || g_loader.IsFaulted() || g_workCrashCount > 3 ||
+	    numSamples <= 0 || numSamples > kBridgeMaxSamples) return false;
 
 	bool monoToStereo = (info->Flags & MIF_MONO_TO_STEREO) != 0;
 	bool hasOutput = false;
-	auto* mi = g_loader.GetMasterInfo();
 
 	int offset = 0;
 	while (offset < numSamples) {
@@ -375,26 +257,12 @@ static void DoWork(int numSamples, int workMode) {
 					interleavedBuf[i * 2] = audio->inputLeft[offset + i];
 					interleavedBuf[i * 2 + 1] = audio->inputRight[offset + i];
 				}
-			} else {
-				memset(interleavedBuf, 0, blockSize * 2 * sizeof(float));
 			}
 			bool blockOut = false;
 			bool ok = SEH_Call([&]() {
 				blockOut = machine->Work(interleavedBuf, blockSize, workMode);
 			});
-			if (!ok) {
-				g_workCrashCount++;
-				static int mdkCrashLog = 0;
-				if (mdkCrashLog++ < 10) {
-					char dbg[256];
-					snprintf(dbg, sizeof(dbg),
-						"[BuzzBridgeHost32] MDK Work CRASH: count=%d blk=%d mode=%d pos30=%d pos34=%d\n",
-						g_workCrashCount, blockSize, workMode,
-						*(int*)((char*)machine + 0x30), *(int*)((char*)machine + 0x34));
-					OutputDebugStringA(dbg);
-				}
-				return;
-			}
+			if (!ok) { g_workCrashCount++; return false; }
 			if (blockOut) {
 				// De-interleave stereo output
 				for (int i = 0; i < blockSize; i++) {
@@ -422,7 +290,7 @@ static void DoWork(int numSamples, int workMode) {
 			bool ok = SEH_Call([&]() {
 				blockOut = machine->WorkMonoToStereo(inBuf, outBuf, blockSize, workMode);
 			});
-			if (!ok) { g_workCrashCount++; return; }
+			if (!ok) { g_workCrashCount++; return false; }
 			if (blockOut) {
 				memcpy(audio->outputLeft + offset, inBuf, blockSize * sizeof(float));
 				memcpy(audio->outputRight + offset, outBuf, blockSize * sizeof(float));
@@ -443,7 +311,7 @@ static void DoWork(int numSamples, int workMode) {
 			bool ok = SEH_Call([&]() {
 				blockOut = machine->Work(workBuf, blockSize, workMode);
 			});
-			if (!ok) { g_workCrashCount++; return; }
+			if (!ok) { g_workCrashCount++; return false; }
 			if (blockOut) {
 				memcpy(audio->outputLeft + offset, workBuf, blockSize * sizeof(float));
 				memcpy(audio->outputRight + offset, workBuf, blockSize * sizeof(float));
@@ -454,24 +322,10 @@ static void DoWork(int numSamples, int workMode) {
 			}
 		}
 		offset += blockSize;
-		if (mi) mi->PosInTick += blockSize;
+		g_loader.AdvanceAudio(blockSize);
 	}
 	audio->hasOutput = hasOutput ? 1 : 0;
-}
-
-// Fast Work thread: waits on event, processes Work via shared memory
-static DWORD WINAPI FastWorkThread(LPVOID) {
-	while (g_running) {
-		DWORD result = WaitForSingleObject(g_hWorkReady, 100);
-		if (result == WAIT_OBJECT_0) {
-			auto* audio = g_sharedMem.GetAudio();
-			if (audio) {
-				DoWork(audio->numSamples, audio->workMode);
-			}
-			SetEvent(g_hWorkDone);
-		}
-	}
-	return 0;
+	return true;
 }
 
 static void HandleWork() {
@@ -480,8 +334,7 @@ static void HandleWork() {
 		g_pipe.SendResponse(kRespError);
 		return;
 	}
-	DoWork(wcmd.numSamples, wcmd.workMode);
-	g_pipe.SendResponse(kRespOk);
+	g_pipe.SendResponse(DoWork(wcmd.numSamples, wcmd.workMode) ? kRespOk : kRespError);
 }
 
 static void HandleStop() {
@@ -501,6 +354,7 @@ static void HandleSetNumTracks() {
 	if (n < minT) n = minT;
 	if (n > maxT) n = maxT;
 	g_numTracks = n;
+	if (info) g_tickParams.reserve(1 + info->numGlobalParameters + (size_t)n * info->numTrackParameters);
 
 	auto* machine = g_loader.GetMachine();
 	if (machine) {
@@ -713,14 +567,6 @@ static void CommandLoop() {
 		if (!g_pipe.ReadCommand(cmd)) {
 			// Pipe broken - exit
 			break;
-		}
-
-		// Only log non-hot-path commands (skip Tick/Work/SetMasterInfo)
-		if (cmd.cmd != kCmdTick && cmd.cmd != kCmdWork && cmd.cmd != kCmdSetMasterInfo) {
-			char dbg[128];
-			snprintf(dbg, sizeof(dbg), "[BuzzBridgeHost32] Cmd: %u payload: %u\n",
-				(unsigned)cmd.cmd, (unsigned)cmd.payloadSize);
-			OutputDebugStringA(dbg);
 		}
 
 		switch (cmd.cmd) {
@@ -975,12 +821,6 @@ int main(int argc, char* argv[])
 		return 1;
 	}
 
-	// Create events for fast Work path
-	std::string workReadyName = "Local\\BuzzBridgeWorkReady_" + g_sessionId;
-	std::string workDoneName = "Local\\BuzzBridgeWorkDone_" + g_sessionId;
-	g_hWorkReady = CreateEventA(nullptr, FALSE, FALSE, workReadyName.c_str()); // auto-reset
-	g_hWorkDone = CreateEventA(nullptr, FALSE, FALSE, workDoneName.c_str());   // auto-reset
-
 	OutputDebugStringA("[BuzzBridgeHost32] Shared memory created, waiting for client...\n");
 
 	// Wait for the 64-bit plugin to connect
@@ -995,31 +835,13 @@ int main(int argc, char* argv[])
 
 	OutputDebugStringA("[BuzzBridgeHost32] Client connected, entering command loop\n");
 
-	// Start fast Work thread (event-based, no pipe overhead)
-	HANDLE hFastWorkThread = nullptr;
-	if (g_hWorkReady && g_hWorkDone) {
-		hFastWorkThread = CreateThread(nullptr, 0, FastWorkThread, nullptr, 0, nullptr);
-		if (hFastWorkThread) {
-			OutputDebugStringA("[BuzzBridgeHost32] Fast Work thread started\n");
-		}
-	}
-
-	// Enter command loop
+	// A single owner executes MIDI, Tick and Work in pipe order.
 	CommandLoop();
-
-	// Stop fast Work thread
-	g_running = false;
-	if (hFastWorkThread) {
-		WaitForSingleObject(hFastWorkThread, 2000);
-		CloseHandle(hFastWorkThread);
-	}
 
 	// Cleanup
 	g_loader.Unload();
 	g_pipe.Close();
 	g_sharedMem.Close();
-	if (g_hWorkReady) { CloseHandle(g_hWorkReady); g_hWorkReady = nullptr; }
-	if (g_hWorkDone) { CloseHandle(g_hWorkDone); g_hWorkDone = nullptr; }
 
 	return 0;
 }

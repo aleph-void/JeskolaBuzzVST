@@ -1,7 +1,8 @@
 cmake_minimum_required(VERSION 3.25.0)
 
-# Derive version from git tag (e.g. v1.2.3 -> 1.2.3.0)
-# Falls back to 0.0.0.0 for non-tagged builds.
+# Keep development and source archive builds on the upcoming patch version.
+# A newer release tag takes precedence.
+set(PROJ_VERSION "1.0.11.0")
 execute_process(
     COMMAND git describe --tags --abbrev=0
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
@@ -12,9 +13,10 @@ execute_process(
 )
 
 if(GIT_TAG_RESULT EQUAL 0 AND GIT_TAG MATCHES "^v?([0-9]+)\\.([0-9]+)\\.([0-9]+)")
-    set(PROJ_VERSION "${CMAKE_MATCH_1}.${CMAKE_MATCH_2}.${CMAKE_MATCH_3}.0")
-else()
-    set(PROJ_VERSION "0.0.0.0")
+    set(TAG_VERSION "${CMAKE_MATCH_1}.${CMAKE_MATCH_2}.${CMAKE_MATCH_3}.0")
+    if(TAG_VERSION VERSION_GREATER PROJ_VERSION)
+        set(PROJ_VERSION "${TAG_VERSION}")
+    endif()
 endif()
 
 project(JeskolaBuzzVst
@@ -91,13 +93,13 @@ target_include_directories(BuzzBridge PRIVATE
 
 target_link_libraries(BuzzBridge PRIVATE sdk comctl32)
 target_compile_features(BuzzBridge PUBLIC cxx_std_17)
+target_compile_definitions(BuzzBridge PRIVATE BUZZVST_VERSION_STR="${PROJECT_VERSION}")
 
 if(MSVC)
     target_compile_options(BuzzBridge PRIVATE /EHa)
     target_compile_definitions(BuzzBridge PRIVATE
         _CRT_SECURE_NO_WARNINGS
         NOMINMAX
-        BUZZVST_VERSION_STR="${PROJECT_VERSION}"
     )
 endif()
 
@@ -166,6 +168,7 @@ add_executable(BuzzProcessorTests
     ${BUZZ_SOURCES}
     ${BRIDGE_SOURCES}
     src/vst3/BuzzProcessor.cpp
+    src/vst3/EffectProcessor.cpp
     src/vst3/BuzzController.cpp
     src/vst3/BuzzPluginView.cpp
     src/vst3/GearScanner.cpp
@@ -184,6 +187,22 @@ if(BUZZVST_64BIT)
 endif()
 set_target_properties(BuzzProcessorTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 add_test(NAME BuzzProcessorTests COMMAND BuzzProcessorTests)
+
+# Exercise the real machine ABI on Windows without installing a Gear library.
+# The x64 runner can use the same fixture through the matching Win32 host.
+set(BUZZ_TEST_BRIDGE_DIR "" CACHE PATH "Directory with Win32 test machine and BuzzBridgeHost32.exe")
+if(MSVC AND NOT BUZZVST_64BIT)
+    add_library(BuzzTimingMachine MODULE tests/TimingMachine.cpp)
+    target_include_directories(BuzzTimingMachine PRIVATE src)
+    set_target_properties(BuzzTimingMachine PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+    add_dependencies(BuzzProcessorTests BuzzTimingMachine)
+    set(BUZZ_TEST_BRIDGE_DIR "$<TARGET_FILE_DIR:BuzzTimingMachine>")
+endif()
+if(BUZZ_TEST_BRIDGE_DIR)
+    target_sources(BuzzProcessorTests PRIVATE tests/test_MachineTiming.cpp src/vst3/GeneratorProcessor.cpp
+        sdk/public.sdk/source/common/memorystream.cpp)
+    target_compile_definitions(BuzzProcessorTests PRIVATE BUZZ_TEST_BRIDGE_DIR="${BUZZ_TEST_BRIDGE_DIR}")
+endif()
 
 if(NOT BUZZVST_64BIT)
     enable_testing()

@@ -2,6 +2,7 @@
 
 #include "public.sdk/source/vst/vstaudioeffect.h"
 #include "pluginterfaces/vst/ivstevents.h"
+#include "pluginterfaces/vst/ivstparameterchanges.h"
 #include "../buzz/BuzzMachineLoader.h"
 #include "../buzz/BuzzParamLayout.h"
 #include "../common/SEHGuard.h"
@@ -14,7 +15,7 @@
 
 #include <vector>
 #include <string>
-#include <atomic>
+#include <bitset>
 #include <mutex>
 
 namespace BuzzVst {
@@ -53,12 +54,25 @@ protected:
 	// Check if this processor accepts the given machine type
 	virtual bool acceptsMachineType(int type) const = 0;
 
-	// Process parameter changes from the host
-	void processParameterChanges(IParameterChanges* changes);
+	// Host queues remain valid only during process().
+	struct ParamCursor {
+		IParamValueQueue* queue;
+		ParamID id;
+		int32 index;
+		int32 offset;
+		ParamValue value;
+	};
+	std::vector<ParamCursor> automation;
+	ParamCursor processParameterChanges(IParameterChanges* changes);
+	int32 applyParameterChanges(int32 offset);
+	void setParameter(ParamID id, ParamValue value);
 
 	// Collect this block's MIDI events into blockEvents, sorted by sample
 	// offset. They are applied inside the chunk loop at their offsets.
 	void collectMidiEvents(IEventList* events);
+	void rememberReleases(IEventList* events);
+	void replayReleases();
+	void setTrackCount(int count);
 
 	// Apply one MIDI event (note, CC, pressure) to the machine/param buffers.
 	// Returns true if a tick should fire immediately at the event's position
@@ -71,6 +85,8 @@ protected:
 
 	// Update master info from process context
 	void updateMasterInfo(ProcessContext* ctx);
+	void resetTiming();
+	void dispatchTick(int samplesPerTick);
 
 	// Load or reload the Buzz machine DLL
 	bool loadBuzzMachine(const std::string& path, std::string* error = nullptr);
@@ -85,19 +101,14 @@ protected:
 	// actively used in 32-bit builds)
 	BuzzMachineLoader loader;
 
+	// Serialize machine replacement and track/wave edits with rendering.
+	// Also protects command framing on the shared bridge pipe. The audio
+	// thread only tries the lock and never waits for a control operation.
+	std::recursive_mutex machineMutex;
+
 #ifdef BUZZVST_64BIT
 	BridgeClient bridge;
-	// The bridge pipe is not thread-safe. The audio thread (process())
-	// and the message thread (notify(), sendMachineLoadedToController,
-	// setState, etc.) can both issue bridge commands. Without a lock,
-	// two writers interleave bytes on the pipe and the bridge sees a
-	// corrupted protocol — after which every subsequent Work() fails.
-	// This manifested as "loading Rout 909 crashes BespokeSynth": the
-	// controller's load-complete poll triggered hundreds of bridge.
-	// DescribeValue() calls on the message thread while the audio
-	// thread was still calling bridge.Work() every buffer.
-	std::recursive_mutex bridgeMutex;
-	bool bridgeStarted = false;
+	std::vector<BridgeTickParam> tickParams;
 	std::string bridgeHostPath;
 	std::vector<BridgeParamInfo> bridgeParamInfos; // cached for sending to controller
 	std::string bridgeMachineName; // cached machine name from bridge
@@ -148,23 +159,27 @@ protected:
 	// Deferred note-off: if a note-off arrives before a pending note-on is ticked,
 	// defer it so the machine sees the note-on first.
 	bool pendingNoteOff = false;
+	bool noteOnPending = false;
+	bool eventTick = false;
+	// Audio-thread only, including blocks for which machineMutex was busy.
+	std::bitset<16 * 128> missedReleases;
 
 	// Events for the current block, sorted by sample offset (member to avoid
 	// reallocating on the audio thread every block)
-	std::vector<Event> blockEvents;
+	struct ScheduledEvent { Event event; int32 order; };
+	std::vector<ScheduledEvent> blockEvents;
 
 	// Cached master info to avoid sending SetMasterInfo on every process() call
-	int lastSentBpm = 0;
-	int lastSentSampleRate = 0;
-	int lastSentTpb = 0;
+	double tempo = 125.0;
 
 	// Tick timing
-	int samplesUntilNextTick = 0;
+	// Leave the fractional part in the countdown across tempo ticks.
+	double samplesUntilNextTick = 0;
+	double tickPeriod = 60.0 * kBuzzMachineRate / (125.0 * 4);
 	bool firstTick = true;
 
-	// After setState restores params, ignore host parameter pushes until
-	// the first tick sends the correct values to the machine.  Some hosts
-	// push stale defaults from the controller, overwriting saved values.
+	// Ignore stale controller defaults at offset zero after a restore.
+	// Later points in the first block are still scheduled automation.
 	bool stateJustRestored = false;
 
 	// Bypass
@@ -192,16 +207,19 @@ protected:
 	// Resamplers (per-channel): output upsamplers + input downsamplers (effects)
 	BuzzResampler resamplerOutL, resamplerOutR;
 	BuzzResampler resamplerInL, resamplerInR;
+	bool sharedOutputHistory = true;
 
 	// Intermediate buffers for machine-rate audio (allocated when resampling)
 	std::vector<float> resampleBufOutL, resampleBufOutR;
 	std::vector<float> resampleBufInL, resampleBufInR;
 
 	// Compute how many machine-rate samples to generate for a given host block
-	int computeMachineSamples(int hostSamples);
+	int computeMachineSamples(int hostSamples) const;
 
 	// Initialise or tear down resamplers based on current host sample rate
 	void updateResamplers();
+	void writeResampledOutput(ProcessData& data, int machineSamples,
+	                          bool startBypass, const ParamCursor& bypassStart);
 };
 
 } // namespace BuzzVst

@@ -6,8 +6,8 @@
 # Input:  dist-wine/BuzzBridge.vst3   (produced by build-linux-wine.sh)
 # Output: dist-wine/BuzzBridge-Linux-<version>.tar.gz
 #
-# The version string is taken from the first positional arg, else
-# `git describe --tags`, else "dev".
+# Prefer an explicit version or an exact release tag. Local development
+# packages use the configured plugin version without a release asset URL.
 
 set -euo pipefail
 
@@ -24,7 +24,15 @@ fi
 if [[ -n "${1:-}" ]]; then
     VERSION="$1"
 else
-    VERSION="$(git -C "${REPO_ROOT}" describe --tags --always 2>/dev/null || echo dev)"
+    VERSION="$(git -C "${REPO_ROOT}" describe --tags --exact-match 2>/dev/null || true)"
+    if [[ -z "${VERSION}" ]]; then
+        VERSION=dev
+        CACHE="${REPO_ROOT}/build-wine/CMakeCache.txt"
+        if [[ -f "${CACHE}" ]]; then
+            BUILD_VERSION="$(sed -n 's/^CMAKE_PROJECT_VERSION:STATIC=\([0-9]*\.[0-9]*\.[0-9]*\)\.0$/\1/p' "${CACHE}")"
+            VERSION="dev${BUILD_VERSION:+-${BUILD_VERSION}}"
+        fi
+    fi
 fi
 
 PKG_NAME="BuzzBridge-Linux-${VERSION}"

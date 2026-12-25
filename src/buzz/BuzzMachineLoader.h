@@ -41,6 +41,11 @@ public:
 
 	// Update master info from VST3 transport
 	void UpdateMasterInfo(double bpm, double sampleRate, int ticksPerBeat = 4);
+	void BeginTick(int samplesPerTick);
+	void AdvanceAudio(int count) {
+		masterInfo.PosInTick += count;
+		callbacks.AdvanceAudioFrame(count);
+	}
 
 private:
 	HMODULE hDll = nullptr;

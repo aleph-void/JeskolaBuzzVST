@@ -29,6 +29,10 @@ public:
 	bool InitMachine();
 	bool Unload();
 	bool SetMasterInfo(int bpm, int sampleRate, int ticksPerBeat);
+	// During a block, MIDI and tick commands are queued until the following
+	// Work or EndAudioBlock. Work always waits for all corresponding replies.
+	void BeginAudioBlock() { batching = true; }
+	bool EndAudioBlock();
 	bool Tick(const std::vector<BridgeTickParam>& params);
 	bool Work(int numSamples, int workMode);
 	bool StopMachine();
@@ -45,15 +49,20 @@ public:
 
 private:
 	bool SendAndWaitOk(BridgeCommand cmd, const void* payload = nullptr, uint32_t payloadSize = 0);
+	bool FlushAudioCommands();
+
+	// Both the request and all pending replies fit in the 64 KiB pipe buffers.
+	static constexpr int kMaxQueuedCommands = 64;
+	char commands[4096];
+	uint32_t queuedBytes = 0;
+	int queuedCommands = 0;
+	bool batching = false;
 
 	std::string sessionId;
 	BridgePipe pipe;
 	BridgeSharedMem sharedMem;
 	HANDLE hProcess = nullptr;
-	HANDLE hWorkReady = nullptr;  // Event: client signals "work params ready"
-	HANDLE hWorkDone = nullptr;   // Event: host signals "work complete"
 	bool processRunning = false;
-	bool fastWorkEnabled = false;
 };
 
 } // namespace BuzzVst

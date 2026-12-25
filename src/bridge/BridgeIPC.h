@@ -39,8 +39,7 @@ struct BridgeSharedAudio {
 	// Whether Work() returned true (has audio output)
 	int32_t hasOutput;
 
-	// Fast-path Work signaling: client writes numSamples+workMode, signals workReady.
-	// Host processes, writes hasOutput, signals workDone. No pipe needed.
+	// Reserved to keep the shared layout compatible with earlier builds.
 	volatile int32_t fastWorkReady;   // 1 = client has written work params
 	volatile int32_t fastWorkDone;    // 1 = host has finished processing
 };
@@ -153,7 +152,7 @@ struct BridgeDescribeValue {
 // Tick data: array of changed param values, terminated by paramId == -1
 struct BridgeTickParam {
 	int32_t paramId;    // -1 = end sentinel
-	int32_t value;
+	int32_t value;      // sentinel carries this tick's sample count (legacy clients send 0)
 };
 #pragma pack(pop)
 
