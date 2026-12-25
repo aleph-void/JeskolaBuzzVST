@@ -1,7 +1,8 @@
 cmake_minimum_required(VERSION 3.25.0)
 
-# Derive version from git tag (e.g. v1.2.3 -> 1.2.3.0)
-# Falls back to 0.0.0.0 for non-tagged builds.
+# Keep development and source archive builds on the upcoming patch version.
+# A newer release tag takes precedence.
+set(PROJ_VERSION "1.0.11.0")
 execute_process(
     COMMAND git describe --tags --abbrev=0
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
@@ -12,9 +13,10 @@ execute_process(
 )
 
 if(GIT_TAG_RESULT EQUAL 0 AND GIT_TAG MATCHES "^v?([0-9]+)\\.([0-9]+)\\.([0-9]+)")
-    set(PROJ_VERSION "${CMAKE_MATCH_1}.${CMAKE_MATCH_2}.${CMAKE_MATCH_3}.0")
-else()
-    set(PROJ_VERSION "0.0.0.0")
+    set(TAG_VERSION "${CMAKE_MATCH_1}.${CMAKE_MATCH_2}.${CMAKE_MATCH_3}.0")
+    if(TAG_VERSION VERSION_GREATER PROJ_VERSION)
+        set(PROJ_VERSION "${TAG_VERSION}")
+    endif()
 endif()
 
 project(JeskolaBuzzVst
@@ -91,13 +93,13 @@ target_include_directories(BuzzBridge PRIVATE
 
 target_link_libraries(BuzzBridge PRIVATE sdk comctl32)
 target_compile_features(BuzzBridge PUBLIC cxx_std_17)
+target_compile_definitions(BuzzBridge PRIVATE BUZZVST_VERSION_STR="${PROJECT_VERSION}")
 
 if(MSVC)
     target_compile_options(BuzzBridge PRIVATE /EHa)
     target_compile_definitions(BuzzBridge PRIVATE
         _CRT_SECURE_NO_WARNINGS
         NOMINMAX
-        BUZZVST_VERSION_STR="${PROJECT_VERSION}"
     )
 endif()
 
